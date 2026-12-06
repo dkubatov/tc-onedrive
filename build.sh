@@ -66,5 +66,5 @@ build "$CC86" build/onedrive-x86.wfx $SYSROOT $B86
 OBJdump="${CC64%-gcc}-objdump"
 for f in build/onedrive-x64.wfx build/onedrive-x86.wfx; do
   echo "== $f: $(file "$f" | cut -d: -f2 | cut -c1-60)"
-  echo "   exports: $("$OBJDUMP" -p "$f" | awk '/Export Address Table/{e=1} e&&/^\s+\[/{print $6} /\[Ordinal\/Name Pointer\]/{exit}' | sort | tr '\n' ' ')"
+  echo "   exports: $("$OBJdump" -p "$f" | awk '/Export Address Table/{e=1} e&&/^\s+\[/{print $6} /\[Ordinal\/Name Pointer\]/{exit}' | sort | tr '\n' ' ')"
 done
