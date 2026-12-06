@@ -1070,6 +1070,71 @@ int od_http_stream(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
 /* ------------------------------------------------------------------ */
 /* ACL: «только текущий пользователь»                                   */
 /* ------------------------------------------------------------------ */
+static BOOL od_acl_is_current_user_only(const WCHAR* path, PSID sid)
+{
+    BOOL ok = FALSE;
+    BOOL dacl_present = FALSE;
+    BOOL dacl_defaulted = FALSE;
+    DWORD attrs;
+    DWORD revision;
+    DWORD rc;
+    ACL_SIZE_INFORMATION info;
+    ACCESS_ALLOWED_ACE* ace = NULL;
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR psd = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control;
+
+    rc = GetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION, NULL, NULL,
+                               &dacl, NULL, &psd);
+    if (rc != ERROR_SUCCESS) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: ACL verification read failed: %lu",
+               (unsigned long)rc);
+        goto done;
+    }
+    if (!GetSecurityDescriptorControl(psd, &control, &revision) ||
+        !(control & SE_DACL_PROTECTED)) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is not protected");
+        goto done;
+    }
+    if (!GetSecurityDescriptorDacl(psd, &dacl_present, &dacl, &dacl_defaulted) ||
+        !dacl_present || dacl == NULL) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is missing");
+        goto done;
+    }
+    ZeroMemory(&info, sizeof(info));
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation) ||
+        info.AceCount != 1 || !GetAce(dacl, 0, (LPVOID*)&ace) || ace == NULL) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is not a single-entry allowlist");
+        goto done;
+    }
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+        !IsValidSid((PSID)&ace->SidStart) ||
+        !EqualSid((PSID)&ace->SidStart, sid) ||
+        (((ace->Mask & GENERIC_ALL) == 0) &&
+         ((ace->Mask & FILE_ALL_ACCESS) != FILE_ALL_ACCESS))) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL entry is not current-user Full Control");
+        goto done;
+    }
+    attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: object disappeared during verification");
+        goto done;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+        ((ace->Header.AceFlags & (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE)) !=
+         (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE))) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: directory DACL is not inheritable");
+        goto done;
+    }
+    ok = TRUE;
+
+done:
+    if (psd)
+        LocalFree(psd);          /* dacl points inside psd */
+    return ok;
+}
+
 BOOL od_restrict_acl(const WCHAR* path)
 {
     if (!path || !path[0]) {
@@ -1081,9 +1146,8 @@ BOOL od_restrict_acl(const WCHAR* path)
     HANDLE htok = NULL;
     TOKEN_USER* tu = NULL;
     PSID sid = NULL;
-    PACL old_dacl = NULL;
     PACL new_dacl = NULL;
-    PSECURITY_DESCRIPTOR psd = NULL;
+    DWORD rc;
 
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &htok)) {
         od_log(OD_LOG_ERROR, L"od_restrict_acl: OpenProcessToken failed: %lu",
@@ -1116,15 +1180,6 @@ BOOL od_restrict_acl(const WCHAR* path)
         goto done;
     }
 
-    /* Существующий DACL (его явные ACE сохраняются; наследование ниже
-     * отключается через PROTECTED_DACL_SECURITY_INFORMATION). */
-    if (GetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
-                              DACL_SECURITY_INFORMATION, NULL, NULL,
-                              &old_dacl, NULL, &psd) != ERROR_SUCCESS) {
-        old_dacl = NULL;
-        psd = NULL;
-    }
-
     EXPLICIT_ACCESSW ea;
     ZeroMemory(&ea, sizeof(ea));
     ea.grfAccessPermissions = GENERIC_ALL;
@@ -1132,26 +1187,27 @@ BOOL od_restrict_acl(const WCHAR* path)
     ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
     BuildTrusteeWithSidW(&ea.Trustee, sid);
 
-    if (SetEntriesInAclW(1, &ea, old_dacl, &new_dacl) != ERROR_SUCCESS) {
+    /* Fresh allowlist: never carry forward inherited or explicit grants. */
+    rc = SetEntriesInAclW(1, &ea, NULL, &new_dacl);
+    if (rc != ERROR_SUCCESS) {
         od_log(OD_LOG_ERROR, L"od_restrict_acl: SetEntriesInAclW failed: %lu",
-               (unsigned long)GetLastError());
+               (unsigned long)rc);
         goto done;
     }
 
-    if (SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
-                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                              NULL, NULL, new_dacl, NULL) != ERROR_SUCCESS) {
+    rc = SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                               NULL, NULL, new_dacl, NULL);
+    if (rc != ERROR_SUCCESS) {
         od_log(OD_LOG_ERROR, L"od_restrict_acl: SetNamedSecurityInfoW failed: %lu",
-               (unsigned long)GetLastError());
+               (unsigned long)rc);
         goto done;
     }
-    ok = TRUE;
+    ok = od_acl_is_current_user_only(path, sid);
 
 done:
     if (new_dacl)
         LocalFree(new_dacl);
-    if (psd)
-        LocalFree(psd);          /* old_dacl указывает внутрь psd */
     free(tu);
     free(sid);
     if (htok)

@@ -50,7 +50,7 @@ find_toolchain
 
 CFLAGS=(-O2 -Wall -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 -Iinc -Isrc
         -Wl,--kill-at,--enable-stdcall-fixup,--exclude-all-symbols -shared -static-libgcc -s)
-LIBS=(-lwinhttp -lshell32 -ladvapi32 -luser32 -lole32)
+LIBS=(-lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lole32)
 SRC=(src/main.c src/graph.c src/auth.c src/util.c src/cJSON.c)
 
 build() { # $1=cc $2=out $3...=extra flags

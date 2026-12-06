@@ -37,7 +37,7 @@
      -Iinc -Isrc -Wl,--kill-at,--enable-stdcall-fixup,--exclude-all-symbols \
      -shared -static-libgcc -s -o build/onedrive-x64.wfx \
      src/main.c src/graph.c src/auth.c src/util.c src/cJSON.c src/onedrive.def \
-     -lwinhttp -lshell32 -ladvapi32 -luser32 -lole32
+     -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lole32
    i686-w64-mingw32-gcc ... -o build/onedrive-x86.wfx ...
    ```
 

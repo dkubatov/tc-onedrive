@@ -8,8 +8,9 @@
  * Scopes: offline_access Files.ReadWrite.All User.Read
  *
  * Токены: g_cfg.token_path — INI-файл, секция [token]:
- *   access_token / refresh_token / expires_at (UTC FILETIME, десятично) / scope
- *   + od_restrict_acl (файл и каталог g_cfg.dir).
+ *   access_token / refresh_token защищены current-user DPAPI;
+ *   expires_at (UTC FILETIME, десятично) / scope открыты.
+ *   Файл и каталог g_cfg.dir имеют проверяемый current-user-only DACL.
  *
  * Потокобезопасность: всё состояние токенов — под одной CRITICAL_SECTION
  * g_auth_cs (инициализация через INIT_ONCE). od_auth_access_token держит
@@ -27,6 +28,7 @@
 #include "cJSON.h"
 #include <shlobj.h>    /* SHCreateDirectoryExW */
 #include <shellapi.h>  /* ShellExecuteW */
+#include <dpapi.h>     /* CryptProtectData / CryptUnprotectData */
 
 /* ------------------------------------------------------------------ */
 /* Константы                                                           */
@@ -43,6 +45,8 @@
 #define OD_TOK_REFRESH L"refresh_token"
 #define OD_TOK_EXPIRES L"expires_at"
 #define OD_TOK_SCOPE   L"scope"
+#define OD_TOK_DPAPI_PREFIX L"dpapi:"
+#define OD_TOK_VALUE_MAX_CHARS (1024u * 1024u)
 
 /* ------------------------------------------------------------------ */
 /* Состояние (всё под g_auth_cs; инициализация через INIT_ONCE)        */
@@ -326,20 +330,256 @@ static void log_token_debug(const WCHAR* tag, const WCHAR* tok)
     od_log(OD_LOG_DEBUG, L"%ls: длина=%d, префикс=%ls", tag, lstrlenW(tok), pref);
 }
 
-/* Запись текущих токенов в INI (вызывается под g_auth_cs). */
-static void save_tokens_locked(void)
+static int hex_value(WCHAR c)
 {
+    if (c >= L'0' && c <= L'9')
+        return (int)(c - L'0');
+    if (c >= L'a' && c <= L'f')
+        return (int)(c - L'a') + 10;
+    if (c >= L'A' && c <= L'F')
+        return (int)(c - L'A') + 10;
+    return -1;
+}
+
+/* DPAPI without CRYPTPROTECT_LOCAL_MACHINE binds ciphertext to this user. */
+static BOOL protect_token_for_storage(const WCHAR* token, WCHAR** stored)
+{
+    static const WCHAR digits[] = L"0123456789abcdef";
+    DATA_BLOB input;
+    DATA_BLOB encrypted;
+    WCHAR* encoded = NULL;
+    size_t chars;
+    size_t i;
+    size_t out_chars;
+    const size_t prefix_chars = (sizeof(OD_TOK_DPAPI_PREFIX) / sizeof(WCHAR)) - 1;
+
+    *stored = NULL;
+    if (token == NULL)
+        return TRUE;
+    chars = wcslen(token) + 1;
+    if (chars > MAXDWORD / sizeof(WCHAR)) {
+        od_log(OD_LOG_ERROR, L"DPAPI: token is too large");
+        return FALSE;
+    }
+    input.cbData = (DWORD)(chars * sizeof(WCHAR));
+    input.pbData = (BYTE*)token;
+    ZeroMemory(&encrypted, sizeof(encrypted));
+    if (!CryptProtectData(&input, L"TCOneDrive OAuth token", NULL, NULL, NULL,
+                          CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) {
+        od_log(OD_LOG_ERROR, L"DPAPI: CryptProtectData failed: %lu",
+               (unsigned long)GetLastError());
+        return FALSE;
+    }
+    if ((size_t)encrypted.cbData > (((size_t)-1 - prefix_chars - 1) / 2)) {
+        od_log(OD_LOG_ERROR, L"DPAPI: protected token is too large");
+        goto done;
+    }
+    out_chars = prefix_chars + (size_t)encrypted.cbData * 2 + 1;
+    if (out_chars > (size_t)-1 / sizeof(WCHAR))
+        goto done;
+    encoded = (WCHAR*)malloc(out_chars * sizeof(WCHAR));
+    if (encoded == NULL)
+        goto done;
+    memcpy(encoded, OD_TOK_DPAPI_PREFIX, prefix_chars * sizeof(WCHAR));
+    for (i = 0; i < encrypted.cbData; i++) {
+        encoded[prefix_chars + i * 2] = digits[encrypted.pbData[i] >> 4];
+        encoded[prefix_chars + i * 2 + 1] = digits[encrypted.pbData[i] & 0x0f];
+    }
+    encoded[out_chars - 1] = 0;
+    *stored = encoded;
+    encoded = NULL;
+
+done:
+    free(encoded);
+    if (encrypted.pbData != NULL)
+        LocalFree(encrypted.pbData);
+    return (*stored != NULL) ? TRUE : FALSE;
+}
+
+static BOOL unprotect_token_from_storage(const WCHAR* stored, WCHAR** token,
+                                         BOOL* was_plaintext)
+{
+    DATA_BLOB encrypted;
+    DATA_BLOB decrypted;
+    BYTE* bytes = NULL;
+    WCHAR* plain = NULL;
+    size_t hex_chars;
+    size_t byte_count;
+    size_t plain_chars;
+    size_t i;
+    int hi, lo;
+    const size_t prefix_chars = (sizeof(OD_TOK_DPAPI_PREFIX) / sizeof(WCHAR)) - 1;
+
+    *token = NULL;
+    *was_plaintext = FALSE;
+    if (wcsncmp(stored, OD_TOK_DPAPI_PREFIX, prefix_chars) != 0) {
+        plain = od_wcsdup(stored);       /* upgrade from the legacy format */
+        if (plain == NULL)
+            return FALSE;
+        *token = plain;
+        *was_plaintext = TRUE;
+        return TRUE;
+    }
+
+    hex_chars = wcslen(stored + prefix_chars);
+    if (hex_chars == 0 || (hex_chars & 1) != 0 || hex_chars / 2 > MAXDWORD) {
+        od_log(OD_LOG_ERROR, L"DPAPI: malformed protected token");
+        return FALSE;
+    }
+    byte_count = hex_chars / 2;
+    bytes = (BYTE*)malloc(byte_count);
+    if (bytes == NULL)
+        return FALSE;
+    for (i = 0; i < byte_count; i++) {
+        hi = hex_value(stored[prefix_chars + i * 2]);
+        lo = hex_value(stored[prefix_chars + i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            od_log(OD_LOG_ERROR, L"DPAPI: malformed protected token");
+            goto done;
+        }
+        bytes[i] = (BYTE)((hi << 4) | lo);
+    }
+
+    encrypted.cbData = (DWORD)byte_count;
+    encrypted.pbData = bytes;
+    ZeroMemory(&decrypted, sizeof(decrypted));
+    if (!CryptUnprotectData(&encrypted, NULL, NULL, NULL, NULL,
+                            CRYPTPROTECT_UI_FORBIDDEN, &decrypted)) {
+        od_log(OD_LOG_ERROR, L"DPAPI: CryptUnprotectData failed: %lu",
+               (unsigned long)GetLastError());
+        goto done;
+    }
+    if (decrypted.cbData < sizeof(WCHAR) ||
+        (decrypted.cbData % sizeof(WCHAR)) != 0) {
+        od_log(OD_LOG_ERROR, L"DPAPI: protected token has an invalid payload");
+        goto done_decrypted;
+    }
+    plain_chars = decrypted.cbData / sizeof(WCHAR);
+    if (((WCHAR*)decrypted.pbData)[plain_chars - 1] != 0 ||
+        wcslen((WCHAR*)decrypted.pbData) != plain_chars - 1) {
+        od_log(OD_LOG_ERROR, L"DPAPI: protected token has an invalid terminator");
+        goto done_decrypted;
+    }
+    plain = od_wcsdup((WCHAR*)decrypted.pbData);
+    if (plain != NULL) {
+        *token = plain;
+        plain = NULL;
+    }
+
+done_decrypted:
+    if (decrypted.pbData != NULL) {
+        SecureZeroMemory(decrypted.pbData, decrypted.cbData);
+        LocalFree(decrypted.pbData);
+    }
+done:
+    if (bytes != NULL) {
+        SecureZeroMemory(bytes, byte_count);
+        free(bytes);
+    }
+    free(plain);
+    return (*token != NULL) ? TRUE : FALSE;
+}
+
+static WCHAR* read_token_value(const WCHAR* key)
+{
+    DWORD cap = 4096;
+
+    while (cap <= OD_TOK_VALUE_MAX_CHARS) {
+        WCHAR* value = (WCHAR*)malloc((size_t)cap * sizeof(WCHAR));
+        DWORD len;
+        if (value == NULL)
+            return NULL;
+        len = GetPrivateProfileStringW(OD_TOK_SECTION, key, L"", value, cap,
+                                       g_cfg.token_path);
+        if (len < cap - 1)
+            return value;
+        free(value);
+        if (cap > OD_TOK_VALUE_MAX_CHARS / 2)
+            break;
+        cap *= 2;
+    }
+    od_log(OD_LOG_ERROR, L"tokens.dat: stored token is too large");
+    return NULL;
+}
+
+static BOOL token_file_acl_ready(void)
+{
+    BOOL created = FALSE;
+    DWORD attrs;
+    DWORD err;
+    HANDLE file;
+
+    attrs = GetFileAttributesW(g_cfg.token_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND) {
+            od_log(OD_LOG_ERROR, L"tokens.dat: GetFileAttributesW failed: %lu",
+                   (unsigned long)err);
+            return FALSE;
+        }
+        file = CreateFileW(g_cfg.token_path, GENERIC_READ | GENERIC_WRITE,
+                           0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
+                od_log(OD_LOG_ERROR, L"tokens.dat: secure creation failed: %lu",
+                       (unsigned long)err);
+                return FALSE;
+            }
+        } else {
+            created = TRUE;
+            CloseHandle(file);
+        }
+        attrs = GetFileAttributesW(g_cfg.token_path);
+    }
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        od_log(OD_LOG_ERROR, L"tokens.dat: path is not a regular file");
+        return FALSE;
+    }
+    if (!od_restrict_acl(g_cfg.token_path)) {
+        if (created)
+            DeleteFileW(g_cfg.token_path);  /* empty: no credential was written */
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Persist only after the file has a verified allowlist, and only as DPAPI blobs. */
+static BOOL save_tokens_locked(void)
+{
+    BOOL ok = FALSE;
     WCHAR num[32];
+    WCHAR* access = NULL;
+    WCHAR* refresh = NULL;
+
     if (g_cfg.token_path[0] == 0)
-        return;
+        return TRUE;
+    if (!protect_token_for_storage(g_access, &access) ||
+        !protect_token_for_storage(g_refresh, &refresh))
+        goto done;
+    if (!token_file_acl_ready())
+        goto done;
+
     ull_to_wdec(g_expires_at, num, 32);
-    if (!WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_ACCESS, g_access, g_cfg.token_path))
-        od_log(OD_LOG_ERROR, L"Не удалось записать access_token в tokens.dat");
-    WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_REFRESH, g_refresh, g_cfg.token_path);
-    WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_EXPIRES, num, g_cfg.token_path);
-    WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_SCOPE, g_scope, g_cfg.token_path);
-    if (!od_restrict_acl(g_cfg.token_path))
-        od_log(OD_LOG_INFO, L"ACL: не удалось ограничить права на tokens.dat");
+    if (!WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_ACCESS, access,
+                                    g_cfg.token_path) ||
+        !WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_REFRESH, refresh,
+                                    g_cfg.token_path) ||
+        !WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_EXPIRES, num,
+                                    g_cfg.token_path) ||
+        !WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_SCOPE, g_scope,
+                                    g_cfg.token_path) ||
+        !WritePrivateProfileStringW(NULL, NULL, NULL, g_cfg.token_path)) {
+        od_log(OD_LOG_ERROR, L"Не удалось безопасно записать tokens.dat");
+        goto done;
+    }
+    ok = TRUE;
+
+done:
+    free(access);
+    free(refresh);
+    return ok;
 }
 
 /* Применить JSON успешного token-ответа к глобальному состоянию и файлу.
@@ -392,10 +632,11 @@ static BOOL apply_token_json(const cJSON* root)
         expires_in = 3600;
     g_expires_at = od_now_100ns() + (ULONGLONG)expires_in * 10000000ULL;
 
-    save_tokens_locked();
+    if (!save_tokens_locked())
+        od_log(OD_LOG_ERROR, L"Токены не сохранены: текущая сессия остаётся в памяти");
     log_token_debug(L"access_token", g_access);
     log_token_debug(L"refresh_token", g_refresh);
-    od_log(OD_LOG_DEBUG, L"токен сохранён, expires_in=%d c, refresh%ls",
+    od_log(OD_LOG_DEBUG, L"токен применён, expires_in=%d c, refresh%ls",
            expires_in, (g_refresh != NULL) ? L" есть" : L" отсутствует");
     return TRUE;
 }
@@ -832,22 +1073,76 @@ cleanup:
 /* ------------------------------------------------------------------ */
 /* Загрузка токенов из INI (вызывается под g_auth_cs при init)         */
 /* ------------------------------------------------------------------ */
-static void load_tokens_locked(void)
+static BOOL load_token_setting(const WCHAR* key, WCHAR** token, BOOL* legacy)
 {
-    WCHAR buf[4096];
-    if (g_cfg.token_path[0] == 0)
-        return;
+    BOOL ok;
+    WCHAR* stored = read_token_value(key);
 
-    GetPrivateProfileStringW(OD_TOK_SECTION, OD_TOK_REFRESH, L"", buf, 4096, g_cfg.token_path);
-    if (buf[0] != 0) {
-        free(g_refresh);
-        g_refresh = od_wcsdup(buf);
+    *token = NULL;
+    *legacy = FALSE;
+    if (stored == NULL)
+        return FALSE;
+    if (stored[0] == 0) {
+        free(stored);
+        return TRUE;
     }
-    GetPrivateProfileStringW(OD_TOK_SECTION, OD_TOK_ACCESS, L"", buf, 4096, g_cfg.token_path);
-    if (buf[0] != 0) {
-        free(g_access);
-        g_access = od_wcsdup(buf);
+    ok = unprotect_token_from_storage(stored, token, legacy);
+    SecureZeroMemory(stored, (wcslen(stored) + 1) * sizeof(WCHAR));
+    free(stored);
+    return ok;
+}
+
+static BOOL load_tokens_locked(void)
+{
+    BOOL legacy_access = FALSE;
+    BOOL legacy_refresh = FALSE;
+    DWORD attrs;
+    DWORD err;
+    WCHAR buf[4096];
+    WCHAR* access = NULL;
+    WCHAR* refresh = NULL;
+
+    if (g_cfg.token_path[0] == 0)
+        return TRUE;
+
+    attrs = GetFileAttributesW(g_cfg.token_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+            return TRUE;
+        od_set_error(L"Не удалось проверить tokens.dat (код %lu)",
+                     (unsigned long)err);
+        return FALSE;
     }
+    if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        od_set_error(L"tokens.dat не является обычным файлом");
+        return FALSE;
+    }
+    /* Never read credentials until retained/inherited grants are gone. */
+    if (!od_restrict_acl(g_cfg.token_path)) {
+        od_set_error(L"Не удалось ограничить и проверить ACL tokens.dat");
+        return FALSE;
+    }
+
+    if (!load_token_setting(OD_TOK_REFRESH, &refresh, &legacy_refresh) ||
+        !load_token_setting(OD_TOK_ACCESS, &access, &legacy_access)) {
+        if (access != NULL) {
+            SecureZeroMemory(access, (wcslen(access) + 1) * sizeof(WCHAR));
+            free(access);
+        }
+        if (refresh != NULL) {
+            SecureZeroMemory(refresh, (wcslen(refresh) + 1) * sizeof(WCHAR));
+            free(refresh);
+        }
+        od_log(OD_LOG_ERROR, L"Сохранённые токены недоступны; потребуется новый вход");
+        return TRUE;
+    }
+
+    free(g_refresh);
+    g_refresh = refresh;
+    free(g_access);
+    g_access = access;
+
     GetPrivateProfileStringW(OD_TOK_SECTION, OD_TOK_SCOPE, L"", buf, 4096, g_cfg.token_path);
     free(g_scope);
     g_scope = (buf[0] != 0) ? od_wcsdup(buf) : od_wcsdup(OD_AUTH_SCOPE);
@@ -855,13 +1150,11 @@ static void load_tokens_locked(void)
     if (buf[0] != 0)
         g_expires_at = wdec_to_ull(buf);
 
-    /* Файл мог быть создан без ACL (например, вручную) — ограничиваем. */
-    if (GetFileAttributesW(g_cfg.token_path) != INVALID_FILE_ATTRIBUTES) {
-        if (!od_restrict_acl(g_cfg.token_path))
-            od_log(OD_LOG_INFO, L"ACL: не удалось ограничить права на tokens.dat");
-    }
+    if ((legacy_access || legacy_refresh) && !save_tokens_locked())
+        od_log(OD_LOG_ERROR, L"Не удалось перевести старые токены в формат DPAPI");
     log_token_debug(L"загружен access_token", g_access);
     log_token_debug(L"загружен refresh_token", g_refresh);
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -871,6 +1164,7 @@ static void load_tokens_locked(void)
 int od_auth_init(void)
 {
     BOOL pending = FALSE;
+    BOOL tokens_ok;
     int dir_err;
 
     if (!InitOnceBeginInitialize(&g_auth_once, 0, &pending, NULL)) {
@@ -898,11 +1192,22 @@ int od_auth_init(void)
         return 0;
     }
 
-    od_restrict_acl(g_cfg.dir);   /* не фатально: od_restrict_acl сам логирует */
+    if (!od_restrict_acl(g_cfg.dir)) {
+        od_set_error(L"Не удалось ограничить и проверить ACL каталога %ls", g_cfg.dir);
+        od_log(OD_LOG_ERROR, L"auth init: небезопасный ACL каталога %ls", g_cfg.dir);
+        lstrcpynW(g_init_err, od_get_error(), 256);
+        InitOnceComplete(&g_auth_once, INIT_ONCE_INIT_FAILED, NULL);
+        return 0;
+    }
 
     EnterCriticalSection(&g_auth_cs);
-    load_tokens_locked();
+    tokens_ok = load_tokens_locked();
     LeaveCriticalSection(&g_auth_cs);
+    if (!tokens_ok) {
+        lstrcpynW(g_init_err, od_get_error(), 256);
+        InitOnceComplete(&g_auth_once, INIT_ONCE_INIT_FAILED, NULL);
+        return 0;
+    }
 
     InitOnceComplete(&g_auth_once, 0, NULL);
     return 1;
