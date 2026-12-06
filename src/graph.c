@@ -15,10 +15,28 @@
 /* ------------------------------------------------------------------ */
 /* OD_LIST — непрозрачный результат листинга (см. od.h)                */
 /* ------------------------------------------------------------------ */
+#define OD_LIST_PAGE_ITEM_LIMIT       200
+#define OD_LIST_REQUEST_LIMIT          64
+#define OD_LIST_TOTAL_ITEM_LIMIT    (OD_LIST_PAGE_ITEM_LIMIT * OD_LIST_REQUEST_LIMIT)
+#define OD_LIST_RETAINED_BYTES_LIMIT ((size_t)2u * 1024u * 1024u)
+#define OD_LIST_RESPONSE_BYTES_LIMIT (2u * 1024u * 1024u)
+#define OD_LIST_REQUEST_TIME_LIMIT_MS ((ULONGLONG)120000u)
+#define OD_LIST_HTTP_TIMEOUT_MS        15000u
+#define OD_LIST_HTTP_ATTEMPTS              2u
+
 struct OD_LIST {
-    int      count;
-    int      cap;
-    OD_ITEM* items;
+    int       count;
+    int       cap;
+    OD_ITEM*  items;
+    WCHAR*    gpath;
+    WCHAR     next_url[OD_URL_MAX];
+    WCHAR*    seen_urls[OD_LIST_REQUEST_LIMIT];
+    unsigned  seen_count;
+    unsigned  request_count;
+    unsigned  total_items;
+    ULONGLONG request_time_ms;
+    size_t    retained_bytes;
+    BOOL      failed;
 };
 
 /* ------------------------------------------------------------------ */
@@ -83,11 +101,110 @@ static ULONGLONG od_parse_cr_total(const WCHAR* cr)
     return (ULONGLONG)_wcstoui64(p, NULL, 10);
 }
 
-/* Растущий массив: добавить элемент. 0 = память кончилась. */
+static BOOL od_list_can_retain(const OD_LIST* list, size_t bytes)
+{
+    if (bytes > OD_LIST_RETAINED_BYTES_LIMIT ||
+        list->retained_bytes > OD_LIST_RETAINED_BYTES_LIMIT - bytes) {
+        od_set_error(L"Превышен лимит памяти листинга (%lu байт)",
+                     (unsigned long)OD_LIST_RETAINED_BYTES_LIMIT);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WCHAR* od_list_wcsdup(OD_LIST* list, const WCHAR* value)
+{
+    size_t len;
+    size_t bytes;
+    WCHAR* copy;
+
+    if (value == NULL)
+        return NULL;
+    len = wcslen(value);
+    if (len >= ((size_t)-1) / sizeof(WCHAR)) {
+        od_set_error(L"Слишком длинная строка листинга");
+        return NULL;
+    }
+    bytes = (len + 1) * sizeof(WCHAR);
+    if (!od_list_can_retain(list, bytes))
+        return NULL;
+    copy = (WCHAR*)malloc(bytes);
+    if (copy == NULL) {
+        od_set_error(L"Недостаточно памяти");
+        return NULL;
+    }
+    memcpy(copy, value, bytes);
+    list->retained_bytes += bytes;
+    return copy;
+}
+
+static BOOL od_list_url_seen(const OD_LIST* list, const WCHAR* url)
+{
+    unsigned i;
+
+    for (i = 0; i < list->seen_count; i++) {
+        if (wcscmp(list->seen_urls[i], url) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL od_list_remember_url(OD_LIST* list, const WCHAR* url)
+{
+    WCHAR* copy;
+
+    if (od_list_url_seen(list, url)) {
+        od_set_error(L"Graph повторил URL продолжения листинга");
+        return FALSE;
+    }
+    if (list->seen_count >= OD_LIST_REQUEST_LIMIT) {
+        od_set_error(L"Превышен лимит запросов листинга (%u)",
+                     (unsigned)OD_LIST_REQUEST_LIMIT);
+        return FALSE;
+    }
+    copy = od_list_wcsdup(list, url);
+    if (copy == NULL)
+        return FALSE;
+    list->seen_urls[list->seen_count++] = copy;
+    return TRUE;
+}
+
+static BOOL od_graph_continuation_valid(const WCHAR* url)
+{
+    static const WCHAR prefix[] = L"https://graph.microsoft.com/v1.0/";
+    size_t prefix_len = (sizeof(prefix) / sizeof(prefix[0])) - 1;
+
+    return url != NULL &&
+           _wcsnicmp(url, prefix, prefix_len) == 0 &&
+           url[prefix_len] != L'\0';
+}
+
+/* Растущий массив одной страницы: добавить элемент в пределах byte/item budget. */
 static BOOL od_list_push(OD_LIST* list, const OD_ITEM* it)
 {
+    if (list->count >= OD_LIST_PAGE_ITEM_LIMIT ||
+        list->total_items >= OD_LIST_TOTAL_ITEM_LIMIT) {
+        od_set_error(L"Превышен лимит элементов листинга (%u)",
+                     (unsigned)OD_LIST_TOTAL_ITEM_LIMIT);
+        return FALSE;
+    }
     if (list->count >= list->cap) {
         int ncap = (list->cap > 0) ? list->cap * 2 : 32;
+        size_t old_bytes;
+        size_t new_bytes;
+        size_t added_bytes;
+
+        if (ncap > OD_LIST_PAGE_ITEM_LIMIT)
+            ncap = OD_LIST_PAGE_ITEM_LIMIT;
+        if ((size_t)ncap > OD_LIST_RETAINED_BYTES_LIMIT / sizeof(OD_ITEM)) {
+            od_set_error(L"Превышен лимит памяти листинга");
+            return FALSE;
+        }
+        old_bytes = (size_t)list->cap * sizeof(OD_ITEM);
+        new_bytes = (size_t)ncap * sizeof(OD_ITEM);
+        added_bytes = new_bytes - old_bytes;
+        if (!od_list_can_retain(list, added_bytes))
+            return FALSE;
         OD_ITEM* ni = (OD_ITEM*)realloc(list->items, (size_t)ncap * sizeof(OD_ITEM));
         if (ni == NULL) {
             od_set_error(L"Недостаточно памяти");
@@ -95,9 +212,11 @@ static BOOL od_list_push(OD_LIST* list, const OD_ITEM* it)
         }
         list->items = ni;
         list->cap = ncap;
+        list->retained_bytes += added_bytes;
     }
     list->items[list->count] = *it;
     list->count++;
+    list->total_items++;
     return TRUE;
 }
 
@@ -206,14 +325,141 @@ static void od_upload_session_cancel(const WCHAR* url)
 /* Листинг                                                             */
 /* ------------------------------------------------------------------ */
 
+static BOOL od_graph_list_fetch_page(OD_LIST* list, const WCHAR* url)
+{
+    WCHAR parsed_next[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    cJSON* j = NULL;
+    const cJSON* value;
+    const cJSON* el;
+    const cJSON* nl;
+    DWORD started;
+    DWORD elapsed;
+    BOOL ok = TRUE;
+
+    if (list->request_count >= OD_LIST_REQUEST_LIMIT) {
+        od_set_error(L"Превышен лимит запросов листинга (%u)",
+                     (unsigned)OD_LIST_REQUEST_LIMIT);
+        return FALSE;
+    }
+    if (list->total_items >= OD_LIST_TOTAL_ITEM_LIMIT) {
+        od_set_error(L"Превышен лимит элементов листинга (%u)",
+                     (unsigned)OD_LIST_TOTAL_ITEM_LIMIT);
+        return FALSE;
+    }
+    if (list->request_time_ms >= OD_LIST_REQUEST_TIME_LIMIT_MS) {
+        od_set_error(L"Превышен лимит времени запросов листинга (%lu мс)",
+                     (unsigned long)OD_LIST_REQUEST_TIME_LIMIT_MS);
+        return FALSE;
+    }
+    if (!od_list_remember_url(list, url))
+        return FALSE;
+
+    list->request_count++;
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"GET";
+    req.url = url;
+    req.with_auth = TRUE;
+    req.follow_redirects = TRUE;
+    req.timeout_ms = OD_LIST_HTTP_TIMEOUT_MS;
+    req.max_attempts = OD_LIST_HTTP_ATTEMPTS;
+    req.max_response_body = OD_LIST_RESPONSE_BYTES_LIMIT;
+    started = GetTickCount();
+    if (!od_http(&req, &resp)) {
+        elapsed = GetTickCount() - started;
+        if (list->request_time_ms > (ULONGLONG)-1 - (ULONGLONG)elapsed)
+            list->request_time_ms = (ULONGLONG)-1;
+        else
+            list->request_time_ms += (ULONGLONG)elapsed;
+        od_http_free(&resp);
+        return FALSE;
+    }
+    elapsed = GetTickCount() - started;
+    if (list->request_time_ms > (ULONGLONG)-1 - (ULONGLONG)elapsed)
+        list->request_time_ms = (ULONGLONG)-1;
+    else
+        list->request_time_ms += (ULONGLONG)elapsed;
+
+    if (resp.status >= 400) {
+        od_graph_http_error(resp.status, resp.body, list->gpath);
+        od_http_free(&resp);
+        return FALSE;
+    }
+    if (resp.body != NULL)
+        j = cJSON_Parse(resp.body);
+    if (j == NULL) {
+        od_set_error(L"Некорректный ответ Graph при листинге: пустой или битый JSON");
+        od_http_free(&resp);
+        return FALSE;
+    }
+
+    value = cJSON_GetObjectItem(j, "value");
+    if (!cJSON_IsArray(value)) {
+        od_set_error(L"Некорректный ответ Graph при листинге: нет массива value");
+        ok = FALSE;
+    } else if (cJSON_GetArraySize(value) > OD_LIST_PAGE_ITEM_LIMIT) {
+        od_set_error(L"Graph вернул больше %u элементов на странице",
+                     (unsigned)OD_LIST_PAGE_ITEM_LIMIT);
+        ok = FALSE;
+    }
+
+    list->count = 0;
+    if (ok) {
+        cJSON_ArrayForEach(el, value) {
+            OD_ITEM it;
+            if (!cJSON_IsObject(el))
+                continue;
+            od_fill_item(&it, el);
+            if (!it.name[0])
+                continue;
+            if (!od_list_push(list, &it)) {
+                ok = FALSE;
+                break;
+            }
+        }
+    }
+
+    parsed_next[0] = 0;
+    nl = cJSON_GetObjectItem(j, "@odata.nextLink");
+    if (ok && cJSON_IsString(nl) && nl->valuestring != NULL &&
+        nl->valuestring[0] != '\0') {
+        WCHAR* w = od_utf8_to_wide_alloc(nl->valuestring);
+        if (w == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            ok = FALSE;
+        } else if (wcslen(w) >= (size_t)OD_URL_MAX) {
+            od_set_error(L"Слишком длинный URL пейджинга");
+            ok = FALSE;
+        } else if (!od_graph_continuation_valid(w)) {
+            od_set_error(L"Graph вернул недопустимый URL продолжения листинга");
+            ok = FALSE;
+        } else if (od_list_url_seen(list, w)) {
+            od_set_error(L"Graph повторил URL продолжения листинга");
+            ok = FALSE;
+        } else {
+            lstrcpynW(parsed_next, w, OD_URL_MAX);
+        }
+        free(w);
+    }
+
+    if (ok && list->count == 0 && parsed_next[0]) {
+        od_set_error(L"Graph вернул пустую страницу с продолжением листинга");
+        ok = FALSE;
+    }
+    if (ok)
+        lstrcpynW(list->next_url, parsed_next, OD_URL_MAX);
+
+    cJSON_Delete(j);
+    od_http_free(&resp);
+    return ok;
+}
+
 OD_LIST* od_graph_list(const WCHAR* gpath)
 {
     WCHAR url[OD_URL_MAX];
-    WCHAR nexturl[OD_URL_MAX];
-    OD_HTTP_RESPONSE resp;
-    OD_HTTP_REQUEST req;
     OD_LIST* list;
-    int page;
 
     if (!od_item_url(gpath,
             L"/children?$top=200&$select=id,name,size,lastModifiedDateTime,createdDateTime,file,folder",
@@ -221,92 +467,41 @@ OD_LIST* od_graph_list(const WCHAR* gpath)
         od_set_error(L"Слишком длинный путь: %ls", gpath);
         return NULL;
     }
-    list = (OD_LIST*)malloc(sizeof(OD_LIST));
+    list = (OD_LIST*)calloc(1, sizeof(OD_LIST));
     if (list == NULL) {
         od_set_error(L"Недостаточно памяти");
         return NULL;
     }
-    list->count = 0;
-    list->cap = 0;
-    list->items = NULL;
-
-    nexturl[0] = 0;
-    for (page = 0; page < 1000; page++) {
-        const WCHAR* cur = (page == 0) ? url : nexturl;
-        cJSON* j = NULL;
-        const cJSON* value;
-        const cJSON* el;
-        const cJSON* nl;
-        BOOL ok = TRUE;
-
-        memset(&resp, 0, sizeof(resp));
-        memset(&req, 0, sizeof(req));
-        req.method = L"GET";
-        req.url = cur;
-        req.with_auth = TRUE;
-        req.follow_redirects = TRUE;
-        if (!od_http(&req, &resp)) {
-            od_http_free(&resp);
-            goto fail;
-        }
-        if (resp.status >= 400) {
-            od_graph_http_error(resp.status, resp.body, gpath);
-            od_http_free(&resp);
-            goto fail;
-        }
-        if (resp.body != NULL)
-            j = cJSON_Parse(resp.body);
-        if (j != NULL) {
-            value = cJSON_GetObjectItem(j, "value");
-            cJSON_ArrayForEach(el, value) {
-                OD_ITEM it;
-                if (!cJSON_IsObject(el))
-                    continue;
-                od_fill_item(&it, el);
-                if (!it.name[0])      /* пустое имя -> пропустить */
-                    continue;
-                if (!od_list_push(list, &it)) {
-                    ok = FALSE;
-                    break;
-                }
-            }
-            nl = cJSON_GetObjectItem(j, "@odata.nextLink");
-            if (ok && cJSON_IsString(nl) && nl->valuestring != NULL && nl->valuestring[0] != '\0') {
-                WCHAR* w = od_utf8_to_wide_alloc(nl->valuestring);
-                if (w == NULL) {
-                    od_set_error(L"Недостаточно памяти");
-                    ok = FALSE;
-                } else if (wcslen(w) >= (size_t)(OD_URL_MAX - 1)) {
-                    od_set_error(L"Слишком длинный URL пейджинга");
-                    free(w);
-                    ok = FALSE;
-                } else {
-                    lstrcpynW(nexturl, w, OD_URL_MAX);
-                    free(w);
-                }
-            } else {
-                nexturl[0] = 0;
-            }
-            cJSON_Delete(j);
-        } else {
-            /* тело пустое/битое — считаем, что больше страниц нет */
-            nexturl[0] = 0;
-        }
-        od_http_free(&resp);
-        if (!ok)
-            goto fail;
-        if (!nexturl[0])
-            break;
-    }
-    if (page >= 1000 && nexturl[0]) {
-        od_set_error(L"Слишком много страниц листинга (>1000): %ls", gpath);
+    list->retained_bytes = sizeof(OD_LIST);
+    list->gpath = od_list_wcsdup(list, gpath);
+    if (list->gpath == NULL)
         goto fail;
-    }
+    if (!od_graph_list_fetch_page(list, url))
+        goto fail;
     return list;
 
 fail:
     od_graph_list_free(list);
     return NULL;
+}
+
+int od_graph_list_next_page(OD_LIST* list)
+{
+    WCHAR url[OD_URL_MAX];
+
+    if (list == NULL || list->failed) {
+        od_set_error(L"Недействительное состояние листинга");
+        return -1;
+    }
+    if (!list->next_url[0])
+        return 0;
+    lstrcpynW(url, list->next_url, OD_URL_MAX);
+    list->next_url[0] = 0;
+    if (!od_graph_list_fetch_page(list, url)) {
+        list->failed = TRUE;
+        return -1;
+    }
+    return 1;
 }
 
 int od_graph_list_count(OD_LIST* list)
@@ -323,8 +518,13 @@ const OD_ITEM* od_graph_list_item(OD_LIST* list, int idx)
 
 void od_graph_list_free(OD_LIST* list)
 {
+    unsigned i;
+
     if (list == NULL)
         return;
+    for (i = 0; i < list->seen_count; i++)
+        free(list->seen_urls[i]);
+    free(list->gpath);
     free(list->items);
     free(list);
 }

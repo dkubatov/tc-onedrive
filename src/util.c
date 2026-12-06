@@ -905,6 +905,7 @@ static int od_http_core(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
     {
         int attempts = 0;        /* выполненные повторы 429/503/504 */
         int auth_retried = 0;    /* один повтор при 401 с новым токеном */
+        DWORD total_attempts = 0;/* все сетевые попытки этого запроса */
 
         for (;;) {
             WCHAR* token = req->with_auth ? od_auth_access_token() : NULL;
@@ -912,6 +913,7 @@ static int od_http_core(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
                 /* ошибка уже установлена в auth.c */
                 goto cleanup;
             }
+            total_attempts++;
 
             hreq = od_open_request(hc, uc.nScheme, path, req, token);
             if (token)
@@ -960,7 +962,8 @@ static int od_http_core(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
                 od_query_resp_headers(hreq, resp);
 
                 if ((status == 429 || status == 503 || status == 504) &&
-                    attempts < OD_HTTP_MAX_TRIES) {
+                    attempts < OD_HTTP_MAX_TRIES &&
+                    (!req->max_attempts || total_attempts < req->max_attempts)) {
                     attempts++;
                     DWORD ms = od_retry_delay_ms(resp->retry_after, attempts);
                     WinHttpCloseHandle(hreq);
@@ -968,7 +971,8 @@ static int od_http_core(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
                     Sleep(ms);
                     continue;           /* новый hreq, тот же hconnect */
                 }
-                if (status == 401 && req->with_auth && !auth_retried) {
+                if (status == 401 && req->with_auth && !auth_retried &&
+                    (!req->max_attempts || total_attempts < req->max_attempts)) {
                     auth_retried = 1;
                     od_auth_invalidate();   /* следующий od_auth_access_token() сделает refresh */
                     WinHttpCloseHandle(hreq);
@@ -982,10 +986,13 @@ static int od_http_core(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
 
     /* --- доставка тела --- */
     if (!sink) {
-        /* od_http: всё тело в память (лимит 64 MiB) */
+        /* od_http: всё тело в память (до 64 MiB или меньшего лимита запроса) */
         DWORD blen = 0;
         BOOL fatal = FALSE;
-        char* body = od_read_all(hreq, OD_HTTP_BODY_MAX, FALSE, &blen, &fatal);
+        size_t body_limit = req->max_response_body;
+        if (body_limit == 0 || body_limit > OD_HTTP_BODY_MAX)
+            body_limit = OD_HTTP_BODY_MAX;
+        char* body = od_read_all(hreq, body_limit, FALSE, &blen, &fatal);
         if (fatal) {
             resp->body = NULL;
             resp->body_len = 0;

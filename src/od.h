@@ -138,11 +138,14 @@ typedef struct {
     BOOL         with_auth;     /* добавить Bearer; при 401 — refresh и 1 повтор   */
     BOOL         follow_redirects; /* FALSE: вернуть 3xx с location, тело не читать */
     DWORD        timeout_ms;    /* 0 => 60000                                     */
+    DWORD        max_attempts;  /* 0 => стандартный retry; иначе максимум запросов */
+    DWORD        max_response_body; /* 0 => 64 MiB; иначе меньший лимит тела       */
 } OD_HTTP_REQUEST;
 
-/* Выполняет запрос. Повторяет 429/503/504 по Retry-After (до 5 раз, пауза <= 30 с).
+/* Выполняет запрос. Повторяет 429/503/504 по Retry-After (до 5 раз, пауза <= 30 с;
+ * max_attempts может задать меньший общий предел попыток).
  * Возвращает 1 = получен HTTP-ответ (любой статус), 0 = транспортная ошибка
- * (od_set_error заполнена). Тело ограничено 64 MiB (иначе 0 + ошибка). */
+ * (od_set_error заполнена). Тело ограничено 64 MiB или max_response_body. */
 int  od_http(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp);
 void od_http_free(OD_HTTP_RESPONSE* resp);
 
@@ -197,10 +200,13 @@ typedef struct {
 
 typedef struct OD_LIST OD_LIST;   /* непрозрачный результат листинга */
 
-/* Полный листинг папки (с пейджингом @odata.nextLink, все элементы в памяти).
- * Пустая папка => валидный список с 0 элементов. NULL = ошибка (od_set_error:
- * 404 => L"Folder not found", 401/403 => сообщение об авторизации). */
+/* Открывает листинг и загружает только первую страницу Graph. Следующие страницы
+ * загружаются по одной через od_graph_list_next_page; предыдущая страница при
+ * этом переиспользуется, поэтому память search-handle ограничена. Пустая папка
+ * => валидный список с 0 элементов. NULL = ошибка (od_set_error заполнена). */
 OD_LIST*        od_graph_list(const WCHAR* gpath);
+/* 1 = следующая страница загружена, 0 = страниц больше нет, -1 = ошибка/лимит. */
+int             od_graph_list_next_page(OD_LIST* list);
 int             od_graph_list_count(OD_LIST* list);
 const OD_ITEM*  od_graph_list_item(OD_LIST* list, int idx);
 void            od_graph_list_free(OD_LIST* list);

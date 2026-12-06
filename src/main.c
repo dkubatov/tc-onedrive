@@ -259,6 +259,10 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
         if (od_wcs_contains(err, L"404") ||
             od_wcs_contains(err, L"not found"))
             SetLastError(ERROR_FILE_NOT_FOUND);
+        else if (od_wcs_contains(err, L"лимит") ||
+                 od_wcs_contains(err, L"memory") ||
+                 od_wcs_contains(err, L"памят"))
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         else
             SetLastError(ERROR_PATH_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
@@ -313,19 +317,33 @@ BOOL __stdcall FsFindNextW(HANDLE Hdl, WIN32_FIND_DATAW* FindData)
 {
     OD_SEARCH* h = (OD_SEARCH*)Hdl;
     int        count;
+    int        page_result;
 
-    if (FindData != NULL)
-        ZeroMemory(FindData, sizeof(*FindData));
-    if (h == NULL || h->list == NULL)
+    if (FindData == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
-
-    count = od_graph_list_count(h->list);
-    if (h->idx < count && FindData != NULL) {
-        fill_find_data_w(od_graph_list_item(h->list, h->idx), FindData);
-        h->idx++;
-        return TRUE;
     }
-    return FALSE;
+    ZeroMemory(FindData, sizeof(*FindData));
+    if (h == NULL || h->list == NULL) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+
+    for (;;) {
+        count = od_graph_list_count(h->list);
+        if (h->idx < count) {
+            fill_find_data_w(od_graph_list_item(h->list, h->idx), FindData);
+            h->idx++;
+            return TRUE;
+        }
+        page_result = od_graph_list_next_page(h->list);
+        if (page_result <= 0) {
+            SetLastError(page_result < 0 ? ERROR_OPERATION_ABORTED
+                                         : ERROR_NO_MORE_FILES);
+            return FALSE;
+        }
+        h->idx = 0;
+    }
 }
 
 BOOL __stdcall FsFindNext(HANDLE Hdl, WIN32_FIND_DATAA* FindData)
