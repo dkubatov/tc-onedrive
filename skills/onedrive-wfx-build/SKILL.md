@@ -5,31 +5,46 @@
 
 ## Linux (mingw-w64, основной путь)
 
-1. Установить тулчейн:
+1. Установить тулчейн (нужен root):
 
    ```bash
    sudo apt-get update && sudo apt-get install -y mingw-w64
    ```
 
-2. Собрать обе архитектуры:
+1-б. **Без root** (контейнер/CI): распаковать .deb в каталог рядом с репо:
+
+   ```bash
+   mkdir -p ../toolchain/debs ../toolchain/hostlibs && cd ../toolchain/debs
+   apt-get download gcc-mingw-w64-x86-64-win32 gcc-mingw-w64-i686-win32 \
+     mingw-w64-x86-64-dev mingw-w64-i686-dev binutils-mingw-w64-x86-64 \
+     binutils-mingw-w64-i686 gcc-mingw-w64-base mingw-w64-common
+   for d in *.deb; do dpkg-deb -x "$d" ../root/; done
+   apt-get download libisl23 libmpc3 libmpfr6          # рантайм cc1
+   for d in lib*.deb; do dpkg-deb -x "$d" ../hostlibs/; done
+   ```
+
+2. Собрать обе архитектуры (скрипт сам находит тулчейн — системный или
+   `../toolchain/root`; можно задать `TC_ONEDRIVE_TOOLCHAIN=/path/to/root`):
 
    ```bash
    ./build.sh
    ```
 
-   Скрипт вызывает:
+   Эквивалентные команды (важные флаги):
 
    ```bash
-   x86_64-w64-mingw32-gcc -shared -O2 -Wall -DUNICODE -D_UNICODE \
-     -o build/onedrive-x64.wfx src/*.c \
-     -lwinhttp -lshell32 -ladvapi32 -luser32 -static-libgcc
-   i686-w64-mingw32-gcc -shared -O2 -Wall -DUNICODE -D_UNICODE -m32 \
-     -o build/onedrive-x86.wfx src/*.c \
-     -lwinhttp -lshell32 -ladvapi32 -luser32 -static-libgcc
+   x86_64-w64-mingw32-gcc -O2 -Wall -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 \
+     -Iinc -Isrc -Wl,--kill-at,--enable-stdcall-fixup,--exclude-all-symbols \
+     -shared -static-libgcc -s -o build/onedrive-x64.wfx \
+     src/main.c src/graph.c src/auth.c src/util.c src/cJSON.c src/onedrive.def \
+     -lwinhttp -lshell32 -ladvapi32 -luser32 -lole32
+   i686-w64-mingw32-gcc ... -o build/onedrive-x86.wfx ...
    ```
 
-   Использовать `_UCRT` / подходящие таргеты, если дистрибутив
-   предоставляет только ucrt-тулчейны (`x86_64-w64-mingw32ucrt-gcc`).
+   - `--kill-at` — имена экспортов без декорации `@N` (так ищет TC);
+   - `--exclude-all-symbols` — экспортируется ТОЛЬКО список из `src/onedrive.def`
+     (иначе mingw автоматически экспортирует все символы cJSON);
+   - `src/onedrive.def` — единый источник правды по экспортам (28 имён).
 
 ## Windows (нативно)
 
@@ -40,25 +55,22 @@
 
 ## Проверка результата
 
-1. Экспорты (обязаны присутствовать, включая W-варианты):
+```bash
+./build.sh                                   # в конце печатает тип и экспорты
+OD=$(command -v x86_64-w64-mingw32-objdump || echo ../toolchain/root/usr/bin/x86_64-w64-mingw32-objdump)
+$OD -p build/onedrive-x64.wfx | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | awk '{print $NF}' | grep -E '^Fs' | sort
+```
 
-   ```bash
-   objdump -p build/onedrive-x64.wfx | grep -E "FsInit|FsFind"
-   ```
-
-   Обязательно: `FsInit`, `FsInitW`, `FsFindFirst`, `FsFindFirstW`,
-   `FsFindNext`, `FsFindNextW`, `FsFindClose`, `FsFindCloseW`,
-   `FsGetDefRootName`. Опциональные реализованные: `FsGetFile(W)`,
-   `FsPutFile(W)`, `FsRenMovFile(W)`, `FsDeleteFile(W)`, `FsMkDir(W)`,
-   `FsRemoveDir(W)`, `FsStatusInfo`, `FsGetBackgroundFlags`.
-
-2. **В таблице экспортов НЕ должно быть пустых заглушек** — каждое
-   экспортируемое имя имеет реальную реализацию (правило WFX SDK).
-3. Тип бинарника: `file build/onedrive-x64.wfx` → PE32+ DLL для x64,
-   PE32 для x86.
-4. Импорты: только системные DLL (`winhttp.dll`, `shell32.dll`,
-   `advapi32.dll`, `api-ms-win-crt-*`/`msvcrt.dll`). Никаких внешних
-   зависимостей — пользователь ставит только .wfx.
+Критерии готовности сборки:
+1. Обе DLL собираются БЕЗ предупреждений `-Wall` (`./build.sh 2>&1 | grep -c warning` = 0).
+2. Множество экспортов = содержимому `src/onedrive.def` (ровно 28, без
+   `cJSON_*`, без пустых заглушек). Обязательны `FsInit(W)`, `FsFindFirst(W)`,
+   `FsFindNext(W)`, `FsFindClose`, `FsGetDefRootName(W)`.
+3. `file build/*.wfx`: `PE32+ ... x86-64` и `PE32 ... Intel i386`.
+4. Импорты — только системные DLL: `KERNEL32 msvcrt ADVAPI32 SHELL32 USER32
+   WINHTTP` (никаких libgcc/libwinpthread — они статичны).
+5. Ни одна W-функция не передаёт `WIN32_FIND_DATA` (typedef) в ANSI-прототип —
+   в ANSI-определениях явно `WIN32_FIND_DATAA` (см. `inc/fsplugin_h_guard_*.h`).
 
 ## Упаковка релиза
 

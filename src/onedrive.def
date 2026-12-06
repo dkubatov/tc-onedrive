@@ -1,0 +1,32 @@
+; Экспортируемые функции WFX (имена без декорирования — собирается с -Wl,--kill-at).
+; Обязательные: FsInit, FsFindFirst, FsFindNext, FsFindClose (+W).
+; Пустых заглушек НЕТ: каждая имя имеет реализацию в src/main.c.
+EXPORTS
+    FsInit
+    FsInitW
+    FsGetDefRootName
+    FsGetDefRootNameW
+    FsFindFirst
+    FsFindFirstW
+    FsFindNext
+    FsFindNextW
+    FsFindClose
+    FsGetFile
+    FsGetFileW
+    FsPutFile
+    FsPutFileW
+    FsMkDir
+    FsMkDirW
+    FsRemoveDir
+    FsRemoveDirW
+    FsDeleteFile
+    FsDeleteFileW
+    FsRenMovFile
+    FsRenMovFileW
+    FsDisconnect
+    FsDisconnectW
+    FsStatusInfo
+    FsStatusInfoW
+    FsGetBackgroundFlags
+    FsLastError
+    FsLastErrorW

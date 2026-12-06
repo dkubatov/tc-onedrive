@@ -19,6 +19,10 @@ WFX-плагин, который показывает ваш OneDrive (личн�
 
 ## Установка
 
+Готовые сборки: [GitHub Releases](https://github.com/dkubatov/tc-onedrive/releases)
+(`onedrive_wfx.zip`: x64 + x86 .wfx). Собрать самостоятельно — `./build.sh`
+(Linux, mingw-w64; можно без root — см. скилл сборки).
+
 1. Total Commander → Configuration → **File system plugins (FS)** → **Add**.
 2. Выберите `onedrive-x64.wfx` (или `onedrive-x86.wfx` для 32-битного TC).
 3. Откройте «Сетевое окружение» → **OneDrive**. При первом входе появится
@@ -59,7 +63,10 @@ Linux (mingw-w64 кросс-компиляция) или Windows (MinGW / MSVC).
 ## Структура репозитория
 
 ```
-inc/fsplugin.h                    — заголовок WFX SDK
+inc/fsplugin.h                    — официальный заголовок WFX SDK (ghisler/WFX-SDK)
+inc/fsplugin_h_guard_*.h          — WIN32_FIND_DATA -> A для ANSI-прототипов при -DUNICODE
+src/od.h                          — внутренний контракт модулей (util/auth/graph/main)
+src/onedrive.def                  — список экспортов (28 имён, единственный источник)
 src/main.c                        — entry points WFX, маппинг путей
 src/auth.c                        — OAuth2 device code flow, хранение токенов
 src/graph.c                       — HTTP-клиент Microsoft Graph

@@ -1,0 +1,1249 @@
+/*
+ * graph.c — Microsoft Graph v1.0 (driveItem) для плагина tc-onedrive.
+ *
+ * Все HTTP — строго через od_http / od_http_stream (util.c).
+ * Все строки к пользователю — UTF-16 (WCHAR), JSON — UTF-8 (cJSON).
+ * Никаких глобальных переменных; thread-safe по контракту od.h
+ * (состояние только на стеке / в локальных структурах).
+ *
+ * Ошибки Graph: od_set_error_http(status, body) + спец. сообщения для
+ * 404 / 401 / 403. Коды возврата — FS_FILE_* (fsplugin.h).
+ */
+#include "od.h"
+#include "cJSON.h"
+
+/* ------------------------------------------------------------------ */
+/* OD_LIST — непрозрачный результат листинга (см. od.h)                */
+/* ------------------------------------------------------------------ */
+struct OD_LIST {
+    int      count;
+    int      cap;
+    OD_ITEM* items;
+};
+
+/* ------------------------------------------------------------------ */
+/* Внутренние хелперы                                                  */
+/* ------------------------------------------------------------------ */
+
+/* %ls в широком printf = широкая строка (MS CRT семантика, mingw-w64). */
+
+/* Ошибка Graph -> od_set_error_http + специфичные сообщения 404/401/403. */
+static void od_graph_http_error(int status, const char* body, const WCHAR* gpath)
+{
+    od_set_error_http(status, body);
+    if (status == 404) {
+        od_set_error(L"Не найдено: %ls", gpath);
+    } else if (status == 401 || status == 403) {
+        cJSON* j = (body != NULL) ? cJSON_Parse(body) : NULL;
+        if (j != NULL) {
+            cJSON* e = cJSON_GetObjectItem(j, "error");
+            cJSON* m = (e != NULL) ? cJSON_GetObjectItem(e, "message") : NULL;
+            if (cJSON_IsString(m) && m->valuestring != NULL) {
+                WCHAR* w = od_utf8_to_wide_alloc(m->valuestring);
+                if (w != NULL) {
+                    od_set_error(L"Нет доступа (проверьте права приложения / client_id): %ls", w);
+                    free(w);
+                    cJSON_Delete(j);
+                    return;
+                }
+            }
+            cJSON_Delete(j);
+        }
+        od_set_error(L"Нет доступа (проверьте права приложения / client_id)");
+    }
+}
+
+/* Имя для progress-колбэка TC: "\Dir\file.txt" из Graph-пути. malloc, caller free. */
+static WCHAR* od_remote_name_alloc(const WCHAR* gpath)
+{
+    size_t n = wcslen(gpath);
+    size_t i;
+    WCHAR* s = (WCHAR*)malloc((n + 2) * sizeof(WCHAR));
+    if (s == NULL)
+        return NULL;
+    s[0] = L'\\';
+    for (i = 0; i < n; i++)
+        s[i + 1] = (gpath[i] == L'/') ? L'\\' : gpath[i];
+    s[n + 1] = 0;
+    return s;
+}
+
+/* "bytes 0-99/12345" -> 12345 (0 = неизвестно). */
+static ULONGLONG od_parse_cr_total(const WCHAR* cr)
+{
+    const WCHAR* p;
+    if (cr == NULL || !cr[0])
+        return 0;
+    p = wcsrchr(cr, L'/');
+    if (p == NULL)
+        return 0;
+    p++;
+    if (!p[0])
+        return 0;
+    return (ULONGLONG)_wcstoui64(p, NULL, 10);
+}
+
+/* Растущий массив: добавить элемент. 0 = память кончилась. */
+static BOOL od_list_push(OD_LIST* list, const OD_ITEM* it)
+{
+    if (list->count >= list->cap) {
+        int ncap = (list->cap > 0) ? list->cap * 2 : 32;
+        OD_ITEM* ni = (OD_ITEM*)realloc(list->items, (size_t)ncap * sizeof(OD_ITEM));
+        if (ni == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            return FALSE;
+        }
+        list->items = ni;
+        list->cap = ncap;
+    }
+    list->items[list->count] = *it;
+    list->count++;
+    return TRUE;
+}
+
+/* Заполнить OD_ITEM из JSON-объекта driveItem. */
+static void od_fill_item(OD_ITEM* it, const cJSON* obj)
+{
+    const cJSON* t;
+    memset(it, 0, sizeof(*it));
+    t = cJSON_GetObjectItem(obj, "name");
+    if (cJSON_IsString(t) && t->valuestring != NULL && t->valuestring[0] != '\0') {
+        WCHAR* w = od_utf8_to_wide_alloc(t->valuestring);
+        if (w != NULL) {
+            lstrcpynW(it->name, w, (int)(sizeof(it->name) / sizeof(WCHAR)));
+            free(w);
+        }
+    }
+    t = cJSON_GetObjectItem(obj, "id");
+    if (cJSON_IsString(t) && t->valuestring != NULL) {
+        WCHAR* w = od_utf8_to_wide_alloc(t->valuestring);
+        if (w != NULL) {
+            lstrcpynW(it->id, w, (int)(sizeof(it->id) / sizeof(WCHAR)));
+            free(w);
+        }
+    }
+    t = cJSON_GetObjectItem(obj, "size");
+    if (cJSON_IsNumber(t) && t->valuedouble > 0.0)
+        it->size = (ULONGLONG)(t->valuedouble + 0.5);
+    t = cJSON_GetObjectItem(obj, "lastModifiedDateTime");
+    if (cJSON_IsString(t) && t->valuestring != NULL)
+        od_iso8601_to_filetime(t->valuestring, &it->mtime);
+    t = cJSON_GetObjectItem(obj, "createdDateTime");
+    if (cJSON_IsString(t) && t->valuestring != NULL)
+        od_iso8601_to_filetime(t->valuestring, &it->ctime);
+    it->is_dir = cJSON_IsObject(cJSON_GetObjectItem(obj, "folder")) ? TRUE : FALSE;
+}
+
+/* id элемента по Graph-пути. 0 = FS_FILE_OK (id в id_out), иначе FS_FILE_*. */
+static int od_graph_get_id(const WCHAR* gpath, WCHAR* id_out, int cap)
+{
+    WCHAR url[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    int st;
+
+    id_out[0] = 0;
+    if (!od_item_url(gpath, L"", url, OD_URL_MAX)) {
+        od_set_error(L"Слишком длинный путь: %ls", gpath);
+        return FS_FILE_WRITEERROR;
+    }
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"GET";
+    req.url = url;
+    req.with_auth = TRUE;
+    req.follow_redirects = TRUE;
+    if (!od_http(&req, &resp)) {          /* транспортная ошибка, od_set_error уже заполнена */
+        od_http_free(&resp);
+        return FS_FILE_WRITEERROR;
+    }
+    st = resp.status;
+    if (st == 200) {
+        cJSON* j = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
+        if (j != NULL) {
+            cJSON* t = cJSON_GetObjectItem(j, "id");
+            if (cJSON_IsString(t) && t->valuestring != NULL) {
+                WCHAR* w = od_utf8_to_wide_alloc(t->valuestring);
+                if (w != NULL) {
+                    lstrcpynW(id_out, w, cap);
+                    free(w);
+                    cJSON_Delete(j);
+                    od_http_free(&resp);
+                    return FS_FILE_OK;
+                }
+            }
+            cJSON_Delete(j);
+        }
+        od_http_free(&resp);
+        od_set_error(L"Некорректный ответ Graph (нет поля id) для: %ls", gpath);
+        return FS_FILE_WRITEERROR;
+    }
+    od_graph_http_error(st, resp.body, gpath);
+    od_http_free(&resp);
+    if (st == 404)
+        return FS_FILE_NOTFOUND;
+    return FS_FILE_WRITEERROR;
+}
+
+/* Отмена upload-сессии (после прерывания пользователем). */
+static void od_upload_session_cancel(const WCHAR* url)
+{
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"DELETE";
+    req.url = url;
+    req.with_auth = FALSE;      /* uploadUrl pre-auth */
+    req.follow_redirects = TRUE;
+    if (!od_http(&req, &resp))
+        od_log(OD_LOG_ERROR, L"Не удалось отменить upload-сессию (HTTP-ошибка)");
+    od_http_free(&resp);
+}
+
+/* ------------------------------------------------------------------ */
+/* Листинг                                                             */
+/* ------------------------------------------------------------------ */
+
+OD_LIST* od_graph_list(const WCHAR* gpath)
+{
+    WCHAR url[OD_URL_MAX];
+    WCHAR nexturl[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    OD_LIST* list;
+    int page;
+
+    if (!od_item_url(gpath,
+            L"/children?$top=200&$select=id,name,size,lastModifiedDateTime,createdDateTime,file,folder",
+            url, OD_URL_MAX)) {
+        od_set_error(L"Слишком длинный путь: %ls", gpath);
+        return NULL;
+    }
+    list = (OD_LIST*)malloc(sizeof(OD_LIST));
+    if (list == NULL) {
+        od_set_error(L"Недостаточно памяти");
+        return NULL;
+    }
+    list->count = 0;
+    list->cap = 0;
+    list->items = NULL;
+
+    nexturl[0] = 0;
+    for (page = 0; page < 1000; page++) {
+        const WCHAR* cur = (page == 0) ? url : nexturl;
+        cJSON* j = NULL;
+        const cJSON* value;
+        const cJSON* el;
+        const cJSON* nl;
+        BOOL ok = TRUE;
+
+        memset(&resp, 0, sizeof(resp));
+        memset(&req, 0, sizeof(req));
+        req.method = L"GET";
+        req.url = cur;
+        req.with_auth = TRUE;
+        req.follow_redirects = TRUE;
+        if (!od_http(&req, &resp)) {
+            od_http_free(&resp);
+            goto fail;
+        }
+        if (resp.status >= 400) {
+            od_graph_http_error(resp.status, resp.body, gpath);
+            od_http_free(&resp);
+            goto fail;
+        }
+        if (resp.body != NULL)
+            j = cJSON_Parse(resp.body);
+        if (j != NULL) {
+            value = cJSON_GetObjectItem(j, "value");
+            cJSON_ArrayForEach(el, value) {
+                OD_ITEM it;
+                if (!cJSON_IsObject(el))
+                    continue;
+                od_fill_item(&it, el);
+                if (!it.name[0])      /* пустое имя -> пропустить */
+                    continue;
+                if (!od_list_push(list, &it)) {
+                    ok = FALSE;
+                    break;
+                }
+            }
+            nl = cJSON_GetObjectItem(j, "@odata.nextLink");
+            if (ok && cJSON_IsString(nl) && nl->valuestring != NULL && nl->valuestring[0] != '\0') {
+                WCHAR* w = od_utf8_to_wide_alloc(nl->valuestring);
+                if (w == NULL) {
+                    od_set_error(L"Недостаточно памяти");
+                    ok = FALSE;
+                } else if (wcslen(w) >= (size_t)(OD_URL_MAX - 1)) {
+                    od_set_error(L"Слишком длинный URL пейджинга");
+                    free(w);
+                    ok = FALSE;
+                } else {
+                    lstrcpynW(nexturl, w, OD_URL_MAX);
+                    free(w);
+                }
+            } else {
+                nexturl[0] = 0;
+            }
+            cJSON_Delete(j);
+        } else {
+            /* тело пустое/битое — считаем, что больше страниц нет */
+            nexturl[0] = 0;
+        }
+        od_http_free(&resp);
+        if (!ok)
+            goto fail;
+        if (!nexturl[0])
+            break;
+    }
+    if (page >= 1000 && nexturl[0]) {
+        od_set_error(L"Слишком много страниц листинга (>1000): %ls", gpath);
+        goto fail;
+    }
+    return list;
+
+fail:
+    od_graph_list_free(list);
+    return NULL;
+}
+
+int od_graph_list_count(OD_LIST* list)
+{
+    return (list != NULL) ? list->count : 0;
+}
+
+const OD_ITEM* od_graph_list_item(OD_LIST* list, int idx)
+{
+    if (list == NULL || idx < 0 || idx >= list->count)
+        return NULL;
+    return &list->items[idx];
+}
+
+void od_graph_list_free(OD_LIST* list)
+{
+    if (list == NULL)
+        return;
+    free(list->items);
+    free(list);
+}
+
+/* ------------------------------------------------------------------ */
+/* Существование элемента                                              */
+/* ------------------------------------------------------------------ */
+
+int od_graph_item_exists(const WCHAR* gpath)
+{
+    WCHAR url[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    int st;
+
+    if (!od_item_url(gpath, L"", url, OD_URL_MAX)) {
+        od_set_error(L"Слишком длинный путь: %ls", gpath);
+        return -1;
+    }
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"GET";
+    req.url = url;
+    req.with_auth = TRUE;
+    req.follow_redirects = TRUE;
+    if (!od_http(&req, &resp)) {
+        od_http_free(&resp);
+        return -1;
+    }
+    st = resp.status;
+    if (st == 200) {
+        od_http_free(&resp);
+        return 1;
+    }
+    if (st == 404) {
+        od_http_free(&resp);
+        return 0;
+    }
+    od_graph_http_error(st, resp.body, gpath);
+    od_http_free(&resp);
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Download (FsGetFile)                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    HANDLE            hfile;
+    ULONGLONG         offset;          /* resume-смещение */
+    ULONGLONG         written;
+    ULONGLONG         total;           /* 0 = неизвестен */
+    BOOL              total_set;
+    OD_HTTP_RESPONSE* resp;            /* для чтения Content-Range по ходу */
+    const WCHAR*      local;
+    WCHAR*            remote;          /* malloc-имя для progress */
+    tProgressProcW    progress;
+    int               plugin_nr;
+    ULONGLONG         last_bytes;      /* байт на момент последнего progress */
+    int               abort;           /* пользователь прервал */
+    int               werr;            /* ошибка WriteFile */
+} OD_DL_CTX;
+
+static int od_dl_sink(void* vctx, const char* data, DWORD len)
+{
+    OD_DL_CTX* c = (OD_DL_CTX*)vctx;
+    DWORD written = 0;
+
+    if (c->abort || c->werr)
+        return 0;
+
+    /* total узнаём из Content-Range ответа (заполняется до тела). */
+    if (!c->total_set && c->resp != NULL && c->resp->content_range[0]) {
+        c->total = od_parse_cr_total(c->resp->content_range);
+        c->total_set = TRUE;
+    }
+
+    if (!WriteFile(c->hfile, data, len, &written, NULL) || written != len) {
+        od_set_error(L"Ошибка записи в локальный файл (Win32 %lu)", GetLastError());
+        c->werr = 1;
+        return 0;
+    }
+    c->written += (ULONGLONG)len;
+
+    /* progress не чаще 1 раза на 256 KiB; percent=0 если total неизвестен. */
+    if (c->progress != NULL && (c->written - c->last_bytes) >= (ULONGLONG)256 * 1024) {
+        int percent = 0;
+        if (c->total > 0) {
+            ULONGLONG p = ((c->offset + c->written) * 100) / c->total;
+            percent = (p > 100) ? 100 : (int)p;
+        }
+        c->last_bytes = c->written;
+        if (c->progress(c->plugin_nr, c->remote, (WCHAR*)c->local, percent) == 0) {
+            c->abort = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flags,
+                      tProgressProcW progress, int plugin_nr)
+{
+    WCHAR url[OD_URL_MAX];
+    WCHAR range_hdr[64];
+    WCHAR* remote = NULL;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    OD_DL_CTX ctx;
+    int rc = FS_FILE_OK;
+    int st;
+    BOOL resume = (copy_flags & FS_COPYFLAGS_RESUME) ? TRUE : FALSE;
+    BOOL use_range;
+    ULONGLONG offset = 0;
+    DWORD attrs;
+
+    /* (a) локальный файл существует и нет OVERWRITE/RESUME */
+    attrs = GetFileAttributesW(local_path);
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        !(copy_flags & FS_COPYFLAGS_OVERWRITE) && !resume)
+        return FS_FILE_EXISTSRESUMEALLOWED;
+
+    /* (b) открыть локальный файл */
+    if (resume && attrs != INVALID_FILE_ATTRIBUTES) {
+        LARGE_INTEGER sz;
+        h = CreateFileW(local_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE && GetFileSizeEx(h, &sz)) {
+            offset = (ULONGLONG)sz.QuadPart;
+            SetFilePointer(h, 0, NULL, FILE_END);
+        } else {
+            if (h != INVALID_HANDLE_VALUE)
+                CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        offset = 0;
+        h = CreateFileW(local_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            od_set_error(L"Не удалось открыть локальный файл (Win32 %lu): %ls",
+                         GetLastError(), local_path);
+            return FS_FILE_WRITEERROR;
+        }
+    }
+
+    remote = od_remote_name_alloc(gpath);
+    if (remote == NULL) {
+        od_set_error(L"Недостаточно памяти");
+        rc = FS_FILE_WRITEERROR;
+        goto done;
+    }
+
+    use_range = (resume && offset > 0) ? TRUE : FALSE;
+    if (use_range)
+        _snwprintf(range_hdr, 64, L"Range: bytes=%I64u-\r\n", offset);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.hfile = h;
+    ctx.offset = offset;
+    ctx.local = local_path;
+    ctx.remote = remote;
+    ctx.progress = progress;
+    ctx.plugin_nr = plugin_nr;
+
+    /* первый progress — до старта, percent 0 */
+    if (progress != NULL &&
+        progress(plugin_nr, remote, (WCHAR*)local_path, 0) == 0) {
+        rc = FS_FILE_USERABORT;   /* файл не удаляем (resume) */
+        goto done;
+    }
+
+    /* (c) GET /content без следования за редиректом */
+    if (!od_item_url(gpath, L"/content", url, OD_URL_MAX)) {
+        od_set_error(L"Слишком длинный путь: %ls", gpath);
+        rc = FS_FILE_READERROR;
+        goto done;
+    }
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"GET";
+    req.url = url;
+    req.extra_headers = use_range ? range_hdr : NULL;
+    req.with_auth = TRUE;
+    req.follow_redirects = FALSE;
+    ctx.resp = &resp;
+    if (!od_http_stream(&req, &resp, od_dl_sink, &ctx)) {
+        od_http_free(&resp);
+        rc = FS_FILE_READERROR;
+        goto done;
+    }
+    st = resp.status;
+
+    /* редирект -> pre-auth Location, второй запрос БЕЗ Authorization */
+    if (st == 302 || st == 303 || st == 307) {
+        WCHAR loc[OD_URL_MAX];
+        if (!resp.location[0]) {
+            od_set_error(L"Redirect без заголовка Location от Graph");
+            od_http_free(&resp);
+            rc = FS_FILE_READERROR;
+            goto done;
+        }
+        lstrcpynW(loc, resp.location, OD_URL_MAX);
+        od_http_free(&resp);
+
+        memset(&resp, 0, sizeof(resp));
+        memset(&req, 0, sizeof(req));
+        req.method = L"GET";
+        req.url = loc;
+        req.extra_headers = use_range ? range_hdr : NULL;
+        req.with_auth = FALSE;
+        req.follow_redirects = TRUE;
+        ctx.resp = &resp;
+        if (!od_http_stream(&req, &resp, od_dl_sink, &ctx)) {
+            od_http_free(&resp);
+            rc = FS_FILE_READERROR;
+            goto done;
+        }
+        st = resp.status;
+    }
+
+    if (st >= 400) {
+        od_graph_http_error(st, resp.body, gpath);
+        od_http_free(&resp);
+        rc = (st == 404) ? FS_FILE_NOTFOUND : FS_FILE_READERROR;
+        goto done;
+    }
+    if (st >= 300) {   /* неожиданный редирект, который не отработали выше */
+        od_set_error(L"Неожиданный редирект при скачивании (HTTP %d)", st);
+        od_http_free(&resp);
+        rc = FS_FILE_READERROR;
+        goto done;
+    }
+    od_http_free(&resp);
+
+    if (ctx.abort) {   /* пользователь прервал — файл оставляем для resume */
+        rc = FS_FILE_USERABORT;
+        goto done;
+    }
+    if (ctx.werr) {
+        rc = FS_FILE_WRITEERROR;
+        goto done;
+    }
+
+    /* последний progress — после завершения, percent 100 */
+    if (progress != NULL &&
+        progress(plugin_nr, remote, (WCHAR*)local_path, 100) == 0) {
+        rc = FS_FILE_USERABORT;
+        goto done;
+    }
+
+    /* (e) MOVE -> удалить удалённый файл (ошибка только в лог) */
+    if (copy_flags & FS_COPYFLAGS_MOVE) {
+        if (!od_graph_delete(gpath))
+            od_log(OD_LOG_ERROR, L"Не удалось удалить исходный файл после MOVE: %ls", gpath);
+    }
+
+done:
+    if (h != INVALID_HANDLE_VALUE)
+        CloseHandle(h);
+    free(remote);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Upload (FsPutFile)                                                  */
+/* ------------------------------------------------------------------ */
+
+int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flags,
+                      tProgressProcW progress, int plugin_nr)
+{
+    HANDLE h = INVALID_HANDLE_VALUE;
+    WCHAR url[OD_URL_MAX];
+    WCHAR upl[OD_URL_MAX];      /* uploadUrl сессии */
+    WCHAR range_hdr[128];
+    WCHAR* remote = NULL;
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    LARGE_INTEGER sz;
+    ULONGLONG total;
+    ULONGLONG start;
+    DWORD chunk;
+    char* buf = NULL;
+    int rc = FS_FILE_OK;
+    const WCHAR* conflict_w;
+    const char* conflict_a;
+    int st;
+
+    /* открыть локальный файл и узнать размер */
+    h = CreateFileW(local_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        od_set_error(L"Не удалось открыть локальный файл (Win32 %lu): %ls",
+                     GetLastError(), local_path);
+        return FS_FILE_READERROR;
+    }
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+        od_set_error(L"Не удалось получить размер локального файла: %ls", local_path);
+        CloseHandle(h);
+        return FS_FILE_READERROR;
+    }
+    total = (ULONGLONG)sz.QuadPart;
+
+    remote = od_remote_name_alloc(gpath);
+    if (remote == NULL) {
+        od_set_error(L"Недостаточно памяти");
+        CloseHandle(h);
+        return FS_FILE_WRITEERROR;
+    }
+
+    /* первый progress — до старта, percent 0 */
+    if (progress != NULL &&
+        progress(plugin_nr, (WCHAR*)local_path, remote, 0) == 0) {
+        free(remote);
+        CloseHandle(h);
+        return FS_FILE_USERABORT;
+    }
+
+    /* (a) существование, если нет ни OVERWRITE, ни RESUME */
+    if (!(copy_flags & FS_COPYFLAGS_OVERWRITE) && !(copy_flags & FS_COPYFLAGS_RESUME)) {
+        int e = od_graph_item_exists(gpath);
+        if (e == 1) {
+            rc = FS_FILE_EXISTS;
+            goto done;
+        }
+        if (e < 0) {
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+    }
+    conflict_w = (copy_flags & FS_COPYFLAGS_OVERWRITE) ? L"replace" : L"fail";
+    conflict_a = (copy_flags & FS_COPYFLAGS_OVERWRITE) ? "replace" : "fail";
+
+    if (total <= (ULONGLONG)OD_SIMPLE_UPLOAD_MAX) {
+        /* (c) простой PUT /content */
+        DWORD need = (DWORD)total;
+        DWORD got = 0;
+        char* body;
+        WCHAR suffix[96];
+
+        body = (char*)malloc(need > 0 ? (size_t)need : 1);
+        if (body == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        while (got < need) {
+            DWORD n = 0;
+            if (!ReadFile(h, body + got, need - got, &n, NULL) || n == 0) {
+                od_set_error(L"Ошибка чтения локального файла: %ls", local_path);
+                free(body);
+                rc = FS_FILE_READERROR;
+                goto done;
+            }
+            got += n;
+        }
+        _snwprintf(suffix, 96, L"/content?@microsoft.graph.conflictBehavior=%ls", conflict_w);
+        if (!od_item_url(gpath, suffix, url, OD_URL_MAX)) {
+            od_set_error(L"Слишком длинный путь: %ls", gpath);
+            free(body);
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        memset(&resp, 0, sizeof(resp));
+        memset(&req, 0, sizeof(req));
+        req.method = L"PUT";
+        req.url = url;
+        req.body = body;
+        req.body_len = need;
+        req.content_type = "application/octet-stream";
+        req.with_auth = TRUE;
+        req.follow_redirects = TRUE;
+        if (!od_http(&req, &resp)) {
+            free(body);
+            od_http_free(&resp);
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        free(body);   /* буфер нужен только на время od_http */
+        st = resp.status;
+        if (st == 200 || st == 201) {
+            od_http_free(&resp);
+            rc = FS_FILE_OK;
+        } else {
+            od_graph_http_error(st, resp.body, gpath);
+            od_http_free(&resp);
+            rc = (st == 404) ? FS_FILE_NOTFOUND :
+                 (st == 409) ? FS_FILE_EXISTS : FS_FILE_WRITEERROR;
+        }
+    } else {
+        /* (d) upload session + чанки */
+        char* sbody = NULL;
+        WCHAR* upload_url_w = NULL;
+        cJSON* root = cJSON_CreateObject();
+        cJSON* item = (root != NULL) ? cJSON_AddObjectToObject(root, "item") : NULL;
+
+        if (item != NULL)
+            cJSON_AddStringToObject(item, "@microsoft.graph.conflictBehavior", conflict_a);
+        if (root != NULL && item != NULL)
+            sbody = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (sbody == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        if (!od_item_url(gpath, L"/createUploadSession", url, OD_URL_MAX)) {
+            od_set_error(L"Слишком длинный путь: %ls", gpath);
+            free(sbody);
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        memset(&resp, 0, sizeof(resp));
+        memset(&req, 0, sizeof(req));
+        req.method = L"POST";
+        req.url = url;
+        req.body = sbody;
+        req.body_len = (DWORD)strlen(sbody);
+        req.content_type = "application/json";
+        req.with_auth = TRUE;
+        req.follow_redirects = TRUE;
+        if (!od_http(&req, &resp)) {
+            free(sbody);
+            od_http_free(&resp);
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        free(sbody);
+        st = resp.status;
+        if (st >= 400) {
+            od_graph_http_error(st, resp.body, gpath);
+            od_http_free(&resp);
+            rc = (st == 404) ? FS_FILE_NOTFOUND :
+                 (st == 409) ? FS_FILE_EXISTS : FS_FILE_WRITEERROR;
+            goto done;
+        }
+        if (resp.body != NULL) {
+            cJSON* j = cJSON_Parse(resp.body);
+            if (j != NULL) {
+                cJSON* u = cJSON_GetObjectItem(j, "uploadUrl");
+                if (cJSON_IsString(u) && u->valuestring != NULL && u->valuestring[0] != '\0')
+                    upload_url_w = od_utf8_to_wide_alloc(u->valuestring);
+                cJSON_Delete(j);
+            }
+        }
+        od_http_free(&resp);
+        if (upload_url_w == NULL || wcslen(upload_url_w) >= (size_t)(OD_URL_MAX - 1)) {
+            od_set_error(L"Graph не вернул корректный uploadUrl для: %ls", gpath);
+            free(upload_url_w);
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+        lstrcpynW(upl, upload_url_w, OD_URL_MAX);
+        free(upload_url_w);
+
+        /* Graph требует фрагменты >= 320 KiB */
+        chunk = g_cfg.chunk_size;
+        if (chunk < 320u * 1024u)
+            chunk = OD_DEFAULT_CHUNK_SIZE;
+
+        buf = (char*)malloc((size_t)chunk);
+        if (buf == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            rc = FS_FILE_WRITEERROR;
+            goto done;
+        }
+
+        start = 0;
+        while (start < total) {
+            DWORD to_read = (DWORD)((total - start > (ULONGLONG)chunk)
+                                    ? chunk : (total - start));
+            DWORD got = 0;
+            int st2;
+
+            while (got < to_read) {
+                DWORD n = 0;
+                if (!ReadFile(h, buf + got, to_read - got, &n, NULL) || n == 0) {
+                    od_set_error(L"Ошибка чтения локального файла: %ls", local_path);
+                    free(buf);
+                    rc = FS_FILE_READERROR;
+                    goto done;
+                }
+                got += n;
+            }
+
+            _snwprintf(range_hdr, 128, L"Content-Range: bytes %I64u-%I64u/%I64u\r\n",
+                       start, start + (ULONGLONG)got - 1, total);
+            memset(&resp, 0, sizeof(resp));
+            memset(&req, 0, sizeof(req));
+            req.method = L"PUT";
+            req.url = upl;             /* pre-auth URL: без Authorization */
+            req.body = buf;
+            req.body_len = got;
+            req.content_type = "application/octet-stream";
+            req.extra_headers = range_hdr;
+            req.with_auth = FALSE;
+            req.follow_redirects = TRUE;
+            if (!od_http(&req, &resp)) {
+                od_http_free(&resp);
+                free(buf);
+                rc = FS_FILE_WRITEERROR;
+                goto done;
+            }
+            st2 = resp.status;
+            if (st2 >= 400) {
+                od_graph_http_error(st2, resp.body, gpath);
+                od_http_free(&resp);
+                free(buf);
+                rc = (st2 == 404) ? FS_FILE_NOTFOUND : FS_FILE_WRITEERROR;
+                goto done;
+            }
+            od_http_free(&resp);
+            if (st2 != 202 && st2 != 200 && st2 != 201) {
+                od_set_error(L"Неожиданный ответ Graph на чанк upload (HTTP %d)", st2);
+                free(buf);
+                rc = FS_FILE_WRITEERROR;
+                goto done;
+            }
+
+            start += (ULONGLONG)got;
+
+            /* progress после каждого чанка */
+            {
+                ULONGLONG p = (total > 0) ? (start * 100) / total : 100;
+                int percent = (p > 100) ? 100 : (int)p;
+                if (progress != NULL &&
+                    progress(plugin_nr, (WCHAR*)local_path, remote, percent) == 0) {
+                    od_upload_session_cancel(upl);
+                    free(buf);
+                    rc = FS_FILE_USERABORT;
+                    goto done;
+                }
+            }
+        }
+        free(buf);
+        rc = FS_FILE_OK;
+    }
+
+    if (rc != FS_FILE_OK)
+        goto done;
+
+    /* последний progress — percent 100 */
+    if (progress != NULL &&
+        progress(plugin_nr, (WCHAR*)local_path, remote, 100) == 0) {
+        rc = FS_FILE_USERABORT;
+        goto done;
+    }
+
+    /* MOVE -> удалить локальный файл (ошибка только в лог) */
+    if (copy_flags & FS_COPYFLAGS_MOVE) {
+        if (!DeleteFileW(local_path))
+            od_log(OD_LOG_ERROR, L"Не удалось удалить локальный файл после MOVE (Win32 %lu): %ls",
+                   GetLastError(), local_path);
+    }
+
+done:
+    free(remote);
+    if (h != INVALID_HANDLE_VALUE)
+        CloseHandle(h);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mkdir                                                               */
+/* ------------------------------------------------------------------ */
+
+int od_graph_mkdir(const WCHAR* gpath)
+{
+    WCHAR parent[1024];
+    WCHAR name[256];
+    WCHAR url[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    char* body = NULL;
+    char* name_u8;
+    int st;
+
+    od_path_split(gpath, parent, 1024, name, 256);
+    if (!name[0]) {
+        od_set_error(L"Некорректное имя папки: %ls", gpath);
+        return FS_FILE_WRITEERROR;
+    }
+    name_u8 = od_wide_to_utf8_alloc(name);
+    if (name_u8 == NULL) {
+        od_set_error(L"Недостаточно памяти");
+        return FS_FILE_WRITEERROR;
+    }
+    {
+        cJSON* root = cJSON_CreateObject();
+        cJSON* folder = (root != NULL) ? cJSON_AddObjectToObject(root, "folder") : NULL;
+        if (root != NULL)
+            cJSON_AddStringToObject(root, "name", name_u8);
+        if (root != NULL && folder != NULL)
+            cJSON_AddStringToObject(root, "@microsoft.graph.conflictBehavior", "fail");
+        if (root != NULL && folder != NULL)
+            body = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+    }
+    free(name_u8);
+    if (body == NULL) {
+        od_set_error(L"Недостаточно памяти");
+        return FS_FILE_WRITEERROR;
+    }
+    if (!od_item_url(parent, L"/children", url, OD_URL_MAX)) {
+        od_set_error(L"Слишком длинный путь: %ls", gpath);
+        free(body);
+        return FS_FILE_WRITEERROR;
+    }
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"POST";
+    req.url = url;
+    req.body = body;
+    req.body_len = (DWORD)strlen(body);
+    req.content_type = "application/json";
+    req.with_auth = TRUE;
+    req.follow_redirects = TRUE;
+    if (!od_http(&req, &resp)) {
+        free(body);
+        od_http_free(&resp);
+        return FS_FILE_WRITEERROR;
+    }
+    free(body);
+    st = resp.status;
+    if (st == 201) {
+        od_http_free(&resp);
+        return FS_FILE_OK;
+    }
+    od_graph_http_error(st, resp.body, gpath);
+    od_http_free(&resp);
+    if (st == 409)
+        return FS_FILE_EXISTS;
+    if (st == 404)
+        return FS_FILE_NOTFOUND;
+    return FS_FILE_WRITEERROR;
+}
+
+/* ------------------------------------------------------------------ */
+/* Delete                                                              */
+/* ------------------------------------------------------------------ */
+
+BOOL od_graph_delete(const WCHAR* gpath)
+{
+    WCHAR url[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    int st;
+
+    if (!od_item_url(gpath, L"", url, OD_URL_MAX)) {
+        od_set_error(L"Слишком длинный путь: %ls", gpath);
+        return FALSE;
+    }
+    memset(&resp, 0, sizeof(resp));
+    memset(&req, 0, sizeof(req));
+    req.method = L"DELETE";
+    req.url = url;
+    req.with_auth = TRUE;
+    req.follow_redirects = TRUE;
+    if (!od_http(&req, &resp)) {
+        od_http_free(&resp);
+        return FALSE;
+    }
+    st = resp.status;
+    if (st == 200 || st == 204) {
+        od_http_free(&resp);
+        return TRUE;
+    }
+    od_graph_http_error(st, resp.body, gpath);
+    od_http_free(&resp);
+    return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rename / move / copy                                                */
+/* ------------------------------------------------------------------ */
+
+int od_graph_renmov(const WCHAR* old_gpath, const WCHAR* new_gpath, BOOL move,
+                    BOOL overwrite, tProgressProcW progress, int plugin_nr)
+{
+    WCHAR old_parent[1024];
+    WCHAR old_name[256];
+    WCHAR new_parent[1024];
+    WCHAR new_name[256];
+    WCHAR url[OD_URL_MAX];
+    OD_HTTP_RESPONSE resp;
+    OD_HTTP_REQUEST req;
+    char* body = NULL;
+    int st;
+
+    od_path_split(old_gpath, old_parent, 1024, old_name, 256);
+    od_path_split(new_gpath, new_parent, 1024, new_name, 256);
+    if (!old_name[0] || !new_name[0]) {
+        od_set_error(L"Некорректный путь: %ls -> %ls", old_gpath, new_gpath);
+        return FS_FILE_WRITEERROR;
+    }
+
+    /* перезапись запрещена и цель существует */
+    if (!overwrite) {
+        int e = od_graph_item_exists(new_gpath);
+        if (e == 1)
+            return FS_FILE_EXISTS;
+        if (e < 0)
+            return FS_FILE_WRITEERROR;
+    }
+
+    if (move) {
+        char* name_u8 = NULL;
+        char* pid_u8 = NULL;
+        WCHAR pid[256];
+        BOOL need_parent;
+        cJSON* root;
+        cJSON* pr;
+
+        /* PATCH {name} и, при смене родителя, {parentReference:{id}} */
+        need_parent = (wcscmp(old_parent, new_parent) != 0);
+        if (need_parent) {
+            int rc = od_graph_get_id(new_parent, pid, 256);
+            if (rc != FS_FILE_OK)
+                return rc;
+            pid_u8 = od_wide_to_utf8_alloc(pid);
+            if (pid_u8 == NULL) {
+                od_set_error(L"Недостаточно памяти");
+                return FS_FILE_WRITEERROR;
+            }
+        }
+        name_u8 = od_wide_to_utf8_alloc(new_name);
+        if (name_u8 == NULL) {
+            free(pid_u8);
+            od_set_error(L"Недостаточно памяти");
+            return FS_FILE_WRITEERROR;
+        }
+        root = cJSON_CreateObject();
+        if (root != NULL)
+            cJSON_AddStringToObject(root, "name", name_u8);
+        pr = (root != NULL && need_parent) ? cJSON_AddObjectToObject(root, "parentReference") : NULL;
+        if (pr != NULL)
+            cJSON_AddStringToObject(pr, "id", pid_u8);
+        if (root != NULL && (!need_parent || pr != NULL))
+            body = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        free(pid_u8);
+        free(name_u8);
+        if (body == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            return FS_FILE_WRITEERROR;
+        }
+        if (!od_item_url(old_gpath, L"", url, OD_URL_MAX)) {
+            od_set_error(L"Слишком длинный путь: %ls", old_gpath);
+            free(body);
+            return FS_FILE_WRITEERROR;
+        }
+        memset(&resp, 0, sizeof(resp));
+        memset(&req, 0, sizeof(req));
+        req.method = L"PATCH";
+        req.url = url;
+        req.body = body;
+        req.body_len = (DWORD)strlen(body);
+        req.content_type = "application/json";
+        req.with_auth = TRUE;
+        req.follow_redirects = TRUE;
+        if (!od_http(&req, &resp)) {
+            free(body);
+            od_http_free(&resp);
+            return FS_FILE_WRITEERROR;
+        }
+        free(body);
+        st = resp.status;
+        if (st == 200) {
+            od_http_free(&resp);
+            return FS_FILE_OK;
+        }
+        if (st == 403)
+            od_set_error(L"Недостаточно прав для операции: %ls -> %ls", old_gpath, new_gpath);
+        else
+            od_graph_http_error(st, resp.body, old_gpath);
+        od_http_free(&resp);
+        if (st == 409)
+            return FS_FILE_EXISTS;
+        if (st == 404)
+            return FS_FILE_NOTFOUND;
+        return FS_FILE_WRITEERROR;
+    }
+
+    /* --- копирование: POST /copy + polling Location --- */
+    {
+        WCHAR pid[256];
+        WCHAR poll_url[OD_URL_MAX];
+        WCHAR* remote_old = NULL;
+        WCHAR* remote_new = NULL;
+        char* name_u8 = NULL;
+        char* pid_u8 = NULL;
+        cJSON* root;
+        cJSON* pr;
+        int rc;
+        int iter;
+
+        rc = od_graph_get_id(new_parent, pid, 256);
+        if (rc != FS_FILE_OK)
+            return rc;
+        pid_u8 = od_wide_to_utf8_alloc(pid);
+        name_u8 = od_wide_to_utf8_alloc(new_name);
+        if (pid_u8 == NULL || name_u8 == NULL) {
+            free(pid_u8);
+            free(name_u8);
+            od_set_error(L"Недостаточно памяти");
+            return FS_FILE_WRITEERROR;
+        }
+        root = cJSON_CreateObject();
+        pr = (root != NULL) ? cJSON_AddObjectToObject(root, "parentReference") : NULL;
+        if (pr != NULL)
+            cJSON_AddStringToObject(pr, "id", pid_u8);
+        if (root != NULL)
+            cJSON_AddStringToObject(root, "name", name_u8);
+        if (root != NULL && pr != NULL)
+            body = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        free(pid_u8);
+        free(name_u8);
+        if (body == NULL) {
+            od_set_error(L"Недостаточно памяти");
+            return FS_FILE_WRITEERROR;
+        }
+        if (!od_item_url(old_gpath, L"/copy?@microsoft.graph.conflictBehavior=fail", url, OD_URL_MAX)) {
+            od_set_error(L"Слишком длинный путь: %ls", old_gpath);
+            free(body);
+            return FS_FILE_WRITEERROR;
+        }
+        memset(&resp, 0, sizeof(resp));
+        memset(&req, 0, sizeof(req));
+        req.method = L"POST";
+        req.url = url;
+        req.body = body;
+        req.body_len = (DWORD)strlen(body);
+        req.content_type = "application/json";
+        req.extra_headers = L"Prefer: response-vigil=false\r\n";
+        req.with_auth = TRUE;
+        req.follow_redirects = TRUE;
+        if (!od_http(&req, &resp)) {
+            free(body);
+            od_http_free(&resp);
+            return FS_FILE_WRITEERROR;
+        }
+        free(body);
+        st = resp.status;
+        if (st == 200 || st == 201) {   /* мелкие файлы Graph копирует синхронно */
+            od_http_free(&resp);
+            return FS_FILE_OK;
+        }
+        if (st != 202 || !resp.location[0]) {
+            od_graph_http_error(st, resp.body, old_gpath);
+            od_http_free(&resp);
+            if (st == 409)
+                return FS_FILE_EXISTS;
+            if (st == 404)
+                return FS_FILE_NOTFOUND;
+            return FS_FILE_WRITEERROR;
+        }
+        lstrcpynW(poll_url, resp.location, OD_URL_MAX);
+        od_http_free(&resp);
+
+        remote_old = od_remote_name_alloc(old_gpath);
+        remote_new = od_remote_name_alloc(new_gpath);
+        if (remote_old == NULL || remote_new == NULL) {
+            free(remote_old);
+            free(remote_new);
+            od_set_error(L"Недостаточно памяти");
+            return FS_FILE_WRITEERROR;
+        }
+
+        rc = FS_FILE_WRITEERROR;
+        /* 30 мин = 900 итераций по 2 с */
+        for (iter = 1; iter <= 900; iter++) {
+            int percent;
+
+            memset(&resp, 0, sizeof(resp));
+            memset(&req, 0, sizeof(req));
+            req.method = L"GET";
+            req.url = poll_url;
+            req.with_auth = TRUE;
+            req.follow_redirects = TRUE;
+            if (!od_http(&req, &resp)) {
+                od_http_free(&resp);
+                rc = FS_FILE_WRITEERROR;
+                goto copy_done;
+            }
+            st = resp.status;
+            if (st == 200) {
+                od_http_free(&resp);
+                rc = FS_FILE_OK;
+                goto copy_done;
+            }
+            if (st >= 400) {
+                od_graph_http_error(st, resp.body, new_gpath);
+                od_http_free(&resp);
+                rc = FS_FILE_WRITEERROR;
+                goto copy_done;
+            }
+            od_http_free(&resp);
+
+            percent = iter * 2;
+            if (percent > 99)
+                percent = 99;
+            if (progress != NULL &&
+                progress(plugin_nr, remote_old, remote_new, percent) == 0) {
+                rc = FS_FILE_USERABORT;
+                goto copy_done;
+            }
+            Sleep(2000);
+        }
+        od_set_error(L"Таймаут копирования (30 минут): %ls -> %ls", old_gpath, new_gpath);
+        rc = FS_FILE_WRITEERROR;
+
+copy_done:
+        if (rc == FS_FILE_OK && progress != NULL)
+            progress(plugin_nr, remote_old, remote_new, 100);
+        free(remote_old);
+        free(remote_new);
+        return rc;
+    }
+}
