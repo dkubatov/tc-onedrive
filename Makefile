@@ -2,8 +2,8 @@
 # или команду из skills/onedrive-wfx-build/SKILL.md.
 CC      ?= x86_64-w64-mingw32-gcc
 CFLAGS  ?= -O2 -Wall -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 -Iinc -Isrc -Wl,--kill-at,--enable-stdcall-fixup,--exclude-all-symbols -shared -static-libgcc -s
-LIBS     = -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lole32
-SRC      = src/main.c src/graph.c src/auth.c src/util.c src/cJSON.c
+LIBS     = -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lgdi32 -lole32
+SRC      = src/main.c src/setup.c src/graph.c src/auth.c src/util.c src/cJSON.c
 
 all: build/onedrive-x64.wfx build/onedrive-x86.wfx
 

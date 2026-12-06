@@ -62,6 +62,13 @@ static ULONGLONG  g_expires_at;  /* UTC FILETIME-значение; 0 если н
 /* Причина провала init (маркер INIT_ONCE_FAILED не хранит текст). */
 static WCHAR g_init_err[256];
 
+/* Активный UI авторизации (сменный: мастер подключения в setup.c).
+ * Запись — od_auth_set_ui под g_auth_cs; чтение — копия под g_auth_cs
+ * (auth_ui_copy) перед каждым входом. g_ui_set == FALSE => встроенный UI
+ * (MessageBoxW в отдельном потоке; при NoMessageBox=1 — headless). */
+static OD_AUTH_UI g_ui;
+static BOOL       g_ui_set;
+
 /* ------------------------------------------------------------------ */
 /* Мелкие helpers (без CRT-специфики)                                  */
 /* ------------------------------------------------------------------ */
@@ -639,13 +646,25 @@ static BOOL apply_token_json(const cJSON* root)
 }
 
 /* ------------------------------------------------------------------ */
-/* MessageBox в отдельном потоке (не блокирует polling)                */
+/* Встроенный UI входа (используется, когда внешний UI не установлен).  */
+/* MessageBox показывается в отдельном потоке (не блокирует polling);   */
+/* при NoMessageBox=1, либо если окно создать/показать не удалось, —    */
+/* headless-режим: код входа только в лог, ожидание через Sleep.        */
+/* Функции вызываются только из device_login_locked под g_auth_cs.      */
 /* ------------------------------------------------------------------ */
 typedef struct {
     WCHAR*       text;     /* владелец: поток (освобождает после MessageBox) */
     volatile LONG closing; /* TRUE = закрываем сами (не считать за Cancel)   */
     int          result;   /* результат MessageBoxW (от потока)              */
 } MSGCTX;
+
+/* Состояние одной попытки входа со встроенным UI (malloc на попытку). */
+typedef struct {
+    MSGCTX msg;
+    HANDLE hthread;        /* поток MessageBox; NULL = headless */
+    DWORD  tid;
+    BOOL   headless;       /* окна нет: NoMessageBox=1 либо окно не удалось показать */
+} BUILTIN_CTX;
 
 static DWORD WINAPI msgbox_thread(LPVOID param)
 {
@@ -676,28 +695,6 @@ static void close_msgbox(DWORD tid)
         EnumThreadWindows(tid, msgbox_enum_cb, 0);
 }
 
-/* Закрыть окно (если живо), дождаться потока (<= 2 с), закрыть handle.
- * MSGCTX освобождается только если поток завершился (иначе осознанно
- * остаётся ему — поток пишет ctx->result и освобождает ctx->text). */
-static void finish_msgbox(MSGCTX* ctx, DWORD tid, HANDLE hthread)
-{
-    DWORD wr;
-    if (ctx != NULL)
-        InterlockedExchange(&ctx->closing, 1);
-    close_msgbox(tid);
-    if (hthread != NULL) {
-        wr = WaitForSingleObject(hthread, 2000);
-        CloseHandle(hthread);
-        if (wr == WAIT_OBJECT_0) {
-            free(ctx);
-        } else {
-            od_log(OD_LOG_ERROR, L"Поток окна входа не завершился за 2 с");
-        }
-    } else {
-        free(ctx);
-    }
-}
-
 /* Ждёт ms с шагами по 250 мс, проверяя жив ли поток MessageBox.
  * TRUE  — время вышло, окно ещё открыто;
  * FALSE — поток завершился (пользователь закрыл окно). */
@@ -715,6 +712,133 @@ static BOOL wait_msgbox_alive(HANDLE hthread, DWORD ms)
         if (WaitForSingleObject(hthread, remain) == WAIT_OBJECT_0)
             return FALSE;
     }
+}
+
+/* OD_AUTH_UI.show_code встроенного UI: собрать текст, показать окно в
+ * отдельном потоке, открыть браузер (в обоих режимах). Код входа не секрет
+ * (действует минуты и требует действия пользователя) — логируем для
+ * headless-сценариев и диагностики. Встроенный UI здесь не отменяет вход;
+ * при невозможности показать окно уходим в headless (код уже в логе). */
+static int builtin_show_code(void* vctx, const WCHAR* user_code,
+                             const WCHAR* verification_uri, int expires_min)
+{
+    BUILTIN_CTX* c = (BUILTIN_CTX*)vctx;
+    WBUF t;
+    WCHAR mins[16];
+    BOOL ok;
+
+    c->headless = g_cfg.no_msgbox;
+    od_log(OD_LOG_INFO, L"Device code: %ls (введите на %ls)", user_code, verification_uri);
+
+    if (!c->headless) {
+        int_to_wdec(expires_min, mins, 16);
+        ok = wbuf_init(&t) &&
+             wbuf_appends(&t, L"Вход в OneDrive\n\nБраузер должен открыться автоматически. Если этого не произошло:\n") &&
+             wbuf_appends(&t, L"1. Откройте в браузере: ") &&
+             wbuf_appends(&t, verification_uri) &&
+             wbuf_appends(&t, L"\n2. Введите код: ") &&
+             wbuf_appends(&t, user_code) &&
+             wbuf_appends(&t, L"\n\n(Код действителен ") &&
+             wbuf_appends(&t, mins) &&
+             wbuf_appends(&t, L" мин)\n\nЭто окно закроется само после входа.\nНажмите OK, чтобы отменить вход.");
+        if (!ok) {
+            wbuf_free(&t);
+            od_log(OD_LOG_ERROR, L"Не хватает памяти для текста окна входа; продолжаем headless");
+            c->headless = TRUE;
+        } else {
+            c->msg.text = t.p;   /* владение переходит потоку */
+            c->hthread = CreateThread(NULL, 0, msgbox_thread, &c->msg, 0, &c->tid);
+            if (c->hthread == NULL) {
+                od_log(OD_LOG_ERROR, L"Не удалось создать окно входа (CreateThread): продолжаем headless");
+                free(c->msg.text);
+                c->msg.text = NULL;
+                c->headless = TRUE;
+            }
+        }
+    }
+
+    /* Сразу открываем браузер; результат игнорируем. */
+    ShellExecuteW(NULL, L"open", verification_uri, NULL, NULL, SW_SHOWNORMAL);
+    return 1;
+}
+
+/* OD_AUTH_UI.wait встроенного UI: подождать ms (порциями по 250 мс, следя
+ * за потоком окна — быстрый отклик на OK). 1 = продолжать ожидание,
+ * 0 = пользователь отказался (OK в окне входа). */
+static int builtin_wait(void* vctx, DWORD ms)
+{
+    BUILTIN_CTX* c = (BUILTIN_CTX*)vctx;
+
+    if (c->hthread == NULL) {            /* headless: просто ждём интервал */
+        Sleep(ms);
+        return 1;
+    }
+    if (wait_msgbox_alive(c->hthread, ms))
+        return 1;                        /* время вышло, окно ещё открыто */
+    /* Поток окна завершился. result==0 — окно вообще не было показано
+     * (нет десктопа/дисплея): это не отмена, продолжаем ждать ввод кода.
+     * IDOK — пользователь явно отказался. */
+    if (c->msg.result == 0) {
+        if (!c->headless) {
+            c->headless = TRUE;
+            od_log(OD_LOG_INFO, L"Окно входа не показано; ждём ввод кода (см. plugin.log)");
+        }
+        Sleep(ms);
+        return 1;
+    }
+    return 0;
+}
+
+/* OD_AUTH_UI.done встроенного UI: закрыть окно (если живо), дождаться
+ * потока (<= 2 с), закрыть handle, освободить контекст. BUILTIN_CTX
+ * освобождается только если поток завершился (иначе осознанно остаётся
+ * ему — поток пишет msg.result и освобождает msg.text). */
+static void builtin_done(void* vctx, int success)
+{
+    BUILTIN_CTX* c = (BUILTIN_CTX*)vctx;
+    (void)success;
+    if (c == NULL)
+        return;
+    InterlockedExchange(&c->msg.closing, 1);
+    close_msgbox(c->tid);
+    if (c->hthread != NULL) {
+        DWORD wr = WaitForSingleObject(c->hthread, 2000);
+        CloseHandle(c->hthread);
+        c->hthread = NULL;
+        if (wr == WAIT_OBJECT_0)
+            free(c);
+        else
+            od_log(OD_LOG_ERROR, L"Поток окна входа не завершился за 2 с");
+    } else {
+        free(c);
+    }
+}
+
+/* Копия активного UI для одной попытки входа. Вызывать ТОЛЬКО под g_auth_cs.
+ * Для внешнего UI возвращается копия g_ui; для встроенного — свежий
+ * BUILTIN_CTX (освобождается в builtin_done). 0 = не хватает памяти. */
+static BOOL auth_ui_copy(OD_AUTH_UI* out)
+{
+    if (g_ui_set) {
+        *out = g_ui;
+        return TRUE;
+    }
+    out->ctx = malloc(sizeof(BUILTIN_CTX));
+    if (out->ctx == NULL)
+        return FALSE;
+    {
+        BUILTIN_CTX* c = (BUILTIN_CTX*)out->ctx;
+        c->msg.text    = NULL;
+        c->msg.closing = 0;
+        c->msg.result  = 0;
+        c->hthread     = NULL;
+        c->tid         = 0;
+        c->headless    = FALSE;
+    }
+    out->show_code = builtin_show_code;
+    out->wait      = builtin_wait;
+    out->done      = builtin_done;
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -799,9 +923,9 @@ static int try_refresh_locked(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Device code flow (вызывается под g_auth_cs)                         */
+/* Device code flow (вызывается под g_auth_cs; UI передаётся копией)   */
 /* ------------------------------------------------------------------ */
-static WCHAR* device_login_locked(void)
+static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
 {
     WCHAR url[192];
     FORM f;
@@ -815,11 +939,15 @@ static WCHAR* device_login_locked(void)
     WCHAR* ver_uri = NULL;
     int expires_in = OD_AUTH_DEFAULT_EXPIRES_IN;
     int interval = OD_AUTH_DEFAULT_INTERVAL;
-    MSGCTX* ctx = NULL;
-    HANDLE hthread = NULL;
-    DWORD tid = 0;
     WCHAR* result = NULL;
     int rc;
+
+    /* Контракт требует show_code/wait (done может быть NULL); защитимся
+     * от некорректного внешнего UI — ошибка вместо краха в TC. */
+    if ((ui->show_code == NULL) || (ui->wait == NULL)) {
+        od_set_error(L"UI авторизации задан некорректно (нет show_code/wait)");
+        return NULL;
+    }
 
     /* --- 1. POST /devicecode --- */
     if (!auth_endpoint(url, 192, L"/oauth2/v2.0/devicecode")) {
@@ -908,58 +1036,11 @@ static WCHAR* device_login_locked(void)
         expires_in = OD_AUTH_DEFAULT_EXPIRES_IN;
     od_log(OD_LOG_INFO, L"Начат вход по device code (код действителен %d c)", expires_in);
 
-    /* --- 2. MessageBox в отдельном потоке + браузер --- */
-    ctx = (MSGCTX*)malloc(sizeof(MSGCTX));
-    if (ctx == NULL) {
-        od_set_error(L"Не хватает памяти для окна входа");
+    /* --- 2. Показ кода через активный UI (браузер открывает сам UI) --- */
+    if (!ui->show_code(ui->ctx, user_code, ver_uri, expires_in / 60)) {
+        od_set_error(L"Вход отменён пользователем");
         goto cleanup;
     }
-    ctx->text = NULL;
-    ctx->closing = 0;
-    ctx->result = 0;
-    {
-        WBUF t;
-        WCHAR mins[16];
-        BOOL ok;
-        int_to_wdec(expires_in / 60, mins, 16);
-        ok = wbuf_init(&t) &&
-             wbuf_appends(&t, L"Вход в OneDrive\n\nБраузер должен открыться автоматически. Если этого не произошло:\n") &&
-             wbuf_appends(&t, L"1. Откройте в браузере: ") &&
-             wbuf_appends(&t, ver_uri) &&
-             wbuf_appends(&t, L"\n2. Введите код: ") &&
-             wbuf_appends(&t, user_code) &&
-             wbuf_appends(&t, L"\n\n(Код действителен ") &&
-             wbuf_appends(&t, mins) &&
-             wbuf_appends(&t, L" мин)\n\nЭто окно закроется само после входа.\nНажмите OK, чтобы отменить вход.");
-        if (!ok) {
-            wbuf_free(&t);
-            od_set_error(L"Не хватает памяти для текста окна входа");
-            goto cleanup;
-        }
-        ctx->text = t.p;   /* владение переходит потоку */
-    }
-    /* Код входа не является секретом (действует минуты и требует действия
-     * пользователя); логируем для headless-сценариев и диагностики. */
-    od_log(OD_LOG_INFO, L"Device code: %ls (введите на %ls)", user_code, ver_uri);
-
-    if (g_cfg.no_msgbox) {
-        /* Headless-режим: окно не показываем, код — только в лог (выше). */
-        free(ctx->text);
-        ctx->text = NULL;
-        free(ctx);
-        ctx = NULL;
-    } else
-    hthread = CreateThread(NULL, 0, msgbox_thread, ctx, 0, &tid);
-    if (ctx != NULL && hthread == NULL) {
-        od_set_error(L"Не удалось создать окно входа (CreateThread)");
-        free(ctx->text);
-        ctx->text = NULL;
-        free(ctx);
-        ctx = NULL;
-        goto cleanup;
-    }
-    /* Сразу открываем браузер; результат игнорируем. */
-    ShellExecuteW(NULL, L"open", ver_uri, NULL, NULL, SW_SHOWNORMAL);
 
     /* --- 3. Polling token endpoint --- */
     if (!auth_endpoint(url, 192, L"/oauth2/v2.0/token")) {
@@ -968,7 +1049,6 @@ static WCHAR* device_login_locked(void)
     }
     {
         ULONGLONG deadline = GetTickCount64() + (ULONGLONG)expires_in * 1000ULL;
-        BOOL headless = FALSE;   /* окно входа показать не удалось — ждём ввод кода */
 
         for (;;) {
             if (GetTickCount64() >= deadline) {
@@ -1056,23 +1136,8 @@ static WCHAR* device_login_locked(void)
             od_http_free(&resp);
             memset(&resp, 0, sizeof(resp));
 
-            /* Спим порциями по 250 мс, следя за окном: быстрый отклик на Cancel. */
-            if (hthread == NULL) {            /* headless: просто ждём интервал */
-                Sleep((DWORD)interval * 1000);
-                continue;
-            }
-            if (!wait_msgbox_alive(hthread, (DWORD)interval * 1000)) {
-                /* Поток окна завершился. result==0 — окно вообще не было показано
-                 * (нет десктопа/дисплея): это не отмена, продолжаем ждать ввод кода.
-                 * IDOK — пользователь явно отказался. */
-                if (ctx->result == 0) {
-                    if (!headless) {
-                        headless = TRUE;
-                        od_log(OD_LOG_INFO, L"Окно входа не показано; ждём ввод кода (см. plugin.log)");
-                    }
-                    Sleep((DWORD)interval * 1000);
-                    continue;
-                }
+            /* Ждём интервал через активный UI (отмена входа -> 0). */
+            if (!ui->wait(ui->ctx, (DWORD)interval * 1000)) {
                 od_set_error(L"Вход отменён пользователем");
                 break;
             }
@@ -1084,10 +1149,8 @@ cleanup:
         cJSON_Delete(root);
     od_http_free(&resp);           /* безопасно и на обнулённой структуре */
     free(body);
-    if (ctx != NULL)
-        finish_msgbox(ctx, tid, hthread);   /* закрывает окно, ждёт поток, CloseHandle */
-    else if (hthread != NULL)
-        CloseHandle(hthread);
+    if (ui->done != NULL)
+        ui->done(ui->ctx, (result != NULL) ? 1 : 0);
     free(device_code);
     free(user_code);
     free(ver_uri);
@@ -1263,7 +1326,14 @@ static WCHAR* access_token_locked(void)
         /* rc == -1 (invalid_grant) — падаем в интерактивный вход */
     }
 
-    return device_login_locked();
+    {
+        OD_AUTH_UI ui;
+        if (!auth_ui_copy(&ui)) {
+            od_set_error(L"Не хватает памяти для UI входа");
+            return NULL;
+        }
+        return device_login_locked(&ui);
+    }
 }
 
 WCHAR* od_auth_access_token(void)
@@ -1285,6 +1355,48 @@ WCHAR* od_auth_access_token(void)
     return result;
 }
 
+
+void od_auth_set_ui(const OD_AUTH_UI* ui)
+{
+    od_auth_init();    /* гарантируем инициализацию g_auth_cs */
+    EnterCriticalSection(&g_auth_cs);
+    if (ui == NULL) {
+        g_ui_set = FALSE;   /* встроенный UI (MessageBox / headless) */
+    } else {
+        g_ui = *ui;         /* копия: указатель владельца можно не сохранять */
+        g_ui_set = TRUE;
+    }
+    LeaveCriticalSection(&g_auth_cs);
+}
+
+int od_auth_login(void)
+{
+    OD_AUTH_UI ui;
+    WCHAR* token;
+
+    if (!od_auth_init())
+        return 0;   /* od_set_error заполнена */
+    if (g_cfg.client_id[0] == 0) {
+        od_set_error(L"ClientId не задан. Зарегистрируйте приложение в Microsoft Entra "
+                     L"(aka.ms/msalappregistration: «Accounts in any directory», "
+                     L"platform «Mobile and desktop applications», public client, "
+                     L"Files.ReadWrite.All + User.Read) и впишите ClientId в "
+                     L"%ls", g_cfg.ini_path);
+        return 0;
+    }
+    EnterCriticalSection(&g_auth_cs);
+    if (!auth_ui_copy(&ui)) {
+        LeaveCriticalSection(&g_auth_cs);
+        od_set_error(L"Не хватает памяти для UI входа");
+        return 0;
+    }
+    token = device_login_locked(&ui);
+    LeaveCriticalSection(&g_auth_cs);
+    if (token == NULL)
+        return 0;   /* od_set_error заполнена */
+    free(token);
+    return 1;
+}
 
 void od_auth_invalidate(void)
 {

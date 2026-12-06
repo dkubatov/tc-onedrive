@@ -127,6 +127,42 @@ void od_config_load(void)
     InitOnceExecuteOnce(&g_cfg_once, od_cfg_once_cb, NULL, NULL);
 }
 
+/* Сохранить ClientId/Tenant в config.ini и обновить g_cfg (контракт od.h).
+ * Пустой client_id допустим (сброс); NULL трактуется как пусто.
+ * tenant == NULL — ключ Tenant не трогаем. 1 = ok, 0 = ошибка записи. */
+int od_auth_save_client(const WCHAR* client_id, const WCHAR* tenant)
+{
+    const WCHAR* cid = client_id ? client_id : L"";
+    BOOL ok;
+
+    od_config_load();
+    if (!g_cfg.ini_path[0]) {
+        od_log(OD_LOG_ERROR, L"od_auth_save_client: путь config.ini неизвестен "
+                              L"(APPDATA недоступен)");
+        return 0;
+    }
+
+    ok = WritePrivateProfileStringW(L"onedrive", L"ClientId", cid, g_cfg.ini_path);
+    if (ok && tenant != NULL)
+        ok = WritePrivateProfileStringW(L"onedrive", L"Tenant", tenant, g_cfg.ini_path);
+    if (!ok) {
+        od_log(OD_LOG_ERROR, L"od_auth_save_client: WritePrivateProfileStringW failed: %lu",
+               (unsigned long)GetLastError());
+        return 0;
+    }
+
+    /* Обновляем конфиг в памяти. Отдельной критической секции у конфига нет:
+     * запись полей идемпотентна и выполняется теми же типами WCHAR[], что
+     * читают остальные модули; копирование с гарантированным терминатором. */
+    lstrcpynW(g_cfg.client_id, cid,
+              (int)(sizeof(g_cfg.client_id) / sizeof(WCHAR)));
+    if (tenant != NULL)
+        lstrcpynW(g_cfg.tenant, tenant,
+                  (int)(sizeof(g_cfg.tenant) / sizeof(WCHAR)));
+    od_log(OD_LOG_INFO, L"ClientId сохранён в %ls", g_cfg.ini_path);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Логирование                                                          */
 /* ------------------------------------------------------------------ */

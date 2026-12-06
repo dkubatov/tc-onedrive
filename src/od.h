@@ -181,6 +181,35 @@ BOOL od_restrict_acl(const WCHAR* path);
  * ждут один login/refresh (критическая секция), затем получают тот же токен. */
 WCHAR* od_auth_access_token(void);
 
+/* ---- Сменный UI авторизации (мастер подключения в setup.c) ---- */
+typedef struct OD_AUTH_UI OD_AUTH_UI;
+struct OD_AUTH_UI {
+    void* ctx;
+    /* Показать код устройства (вызывается ровно один раз на попытку входа,
+     * из потока, выполняющего od_auth_login). Вернуть 0 = пользователь отменил. */
+    int  (*show_code)(void* ctx, const WCHAR* user_code,
+                      const WCHAR* verification_uri, int expires_min);
+    /* Подождать ms (при необходимости — порциями, качая сообщения своего окна).
+     * Вернуть 1 = продолжать ожидание, 0 = отмена. */
+    int  (*wait)(void* ctx, DWORD ms);
+    /* Уведомление о завершении попытки (может быть NULL). success: 1/0. */
+    void (*done)(void* ctx, int success);
+};
+/* Установить UI-бэкенд. Вызывается в FsInit из main.c. Копия структуры хранится
+ * в auth.c (указатель можно не сохранять). od_auth_set_ui(NULL) возвращает
+ * встроенный UI (MessageBoxW; при NoMessageBox=1 — headless-ожидание). */
+void od_auth_set_ui(const OD_AUTH_UI* ui);
+
+/* Интерактивный вход (device code) в вызывающем потоке: получает код, показывает
+ * его через активный UI, поллит token endpoint до успеха/отмены/таймаута.
+ * 1 = токен получен и сохранён (если хранилище доступно), 0 = ошибка/отмена
+ * (od_set_error заполнена). Потокобезопасно (внутри — g_auth_cs). */
+int  od_auth_login(void);
+
+/* Сохранить ClientId/Tenant в config.ini и обновить g_cfg. Пустой client_id
+ * допустим (сброс). 1 = ok. */
+int  od_auth_save_client(const WCHAR* client_id, const WCHAR* tenant);
+
 /* Сбрасывает access-токен в памяти (refresh-токен сохраняется): следующий
  * od_auth_access_token() сделает refresh. Вызывается util.c при HTTP 401. */
 void od_auth_invalidate(void);

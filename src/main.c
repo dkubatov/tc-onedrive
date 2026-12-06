@@ -22,6 +22,10 @@ void __stdcall FsGetDefRootNameW(WCHAR* DefRootName, int maxlen);
 int  __stdcall FsLastError(char* Error, int maxlen);
 int  __stdcall FsLastErrorW(WCHAR* Error, int maxlen);
 
+/* src/setup.c — мастер подключения */
+const OD_AUTH_UI* od_setup_ui(void);
+int  od_setup_run(HWND parent);
+
 /* ------------------------------------------------------------------ */
 /* Глобали (объявлены в od.h) + ANSI-колбэки (static)                  */
 /* ------------------------------------------------------------------ */
@@ -190,6 +194,7 @@ int __stdcall FsInit(int PluginNr, tProgressProc pProgressProc,
     auth_ok = od_auth_init();
     od_log(auth_ok ? OD_LOG_INFO : OD_LOG_ERROR,
            auth_ok ? L"od_auth_init ok" : L"od_auth_init failed");
+    od_auth_set_ui(od_setup_ui());   /* код устройства показываем в мастере, не в MessageBox */
     od_tc_log(MSGTYPE_CONNECT, L"OneDrive plugin loaded");
     return 0;
 }
@@ -209,6 +214,7 @@ int __stdcall FsInitW(int PluginNr, tProgressProcW pProgressProcW,
     auth_ok = od_auth_init();
     od_log(auth_ok ? OD_LOG_INFO : OD_LOG_ERROR,
            auth_ok ? L"od_auth_init ok" : L"od_auth_init failed");
+    od_auth_set_ui(od_setup_ui());   /* код устройства показываем в мастере, не в MessageBox */
     od_tc_log(MSGTYPE_CONNECT, L"OneDrive plugin loaded");
     return 0;
 }
@@ -250,6 +256,19 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
         od_set_error(L"Invalid path: %ls", Path ? Path : L"(null)");
         SetLastError(ERROR_PATH_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
+    }
+    od_config_load();   /* FsFindFirst может прийти до FsInit (hotlist) */
+
+    /* Нет ClientId — запускаем мастер подключения (один простой диалог:
+     * портал регистрации, вставка ID, вход по коду). Только для корня. */
+    if (gpath[0] == 0 && g_cfg.client_id[0] == 0) {
+        od_log(OD_LOG_INFO, L"ClientId не задан — запуск мастера подключения");
+        if (!od_setup_run(NULL)) {
+            od_set_error(L"Подключение OneDrive не настроено (мастер отменён). "
+                         L"ClientId задаётся в %ls", g_cfg.ini_path);
+            SetLastError(ERROR_CANCELLED);
+            return INVALID_HANDLE_VALUE;
+        }
     }
 
     list = od_graph_list(gpath);
