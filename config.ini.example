@@ -1,0 +1,7 @@
+; Пример config.ini — скопировать в %APPDATA%\TCOneDrive\config.ini
+; Обычно всё настраивает мастер подключения; файл нужен только для ручной настройки.
+[onedrive]
+; ClientId=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+Tenant=common
+; LogLevel=1
+; NoMessageBox=0

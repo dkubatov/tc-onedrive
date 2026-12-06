@@ -1,4 +1,5 @@
 *.wfx
+*.wfx64
 build/
 *.o
 *.obj

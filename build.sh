@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Сборка WFX-плагина OneDrive: build/onedrive-x64.wfx и build/onedrive-x86.wfx.
+# Сборка WFX-плагина OneDrive: build/onedrive.wfx (x86) и build/onedrive.wfx64 (x64).
+#
+# ВАЖНО (WFX SDK, 64_bit_support.htm): Total Commander определяет разрядность плагина
+# ПО РАСШИРЕНИЮ: .wfx  = 32-битный, .wfx64 = 64-битный. Оба файла должны иметь одно
+# имя и лежать в одном каталоге. Файл *.wfx с 64-битным содержимым TC отвергает с
+# сообщением "этот плагин только 32-битный".
 #
 # Варианты окружения:
 #  1. системный mingw-w64 (apt install mingw-w64) — компиляторы в PATH;
@@ -60,11 +65,11 @@ build() { # $1=cc $2=out $3...=extra flags
   "$cc" "${CFLAGS[@]}" "$@" "${SRC[@]}" src/onedrive.def -o "$out" "${LIBS[@]}"
 }
 
-build "$CC64" build/onedrive-x64.wfx $SYSROOT $B64
-build "$CC86" build/onedrive-x86.wfx $SYSROOT $B86
+build "$CC64" build/onedrive.wfx64 $SYSROOT $B64
+build "$CC86" build/onedrive.wfx $SYSROOT $B86
 
 OBJdump="${CC64%-gcc}-objdump"
-for f in build/onedrive-x64.wfx build/onedrive-x86.wfx; do
+for f in build/onedrive.wfx64 build/onedrive.wfx; do
   echo "== $f: $(file "$f" | cut -d: -f2 | cut -c1-60)"
   echo "   exports ($("$OBJdump" -p "$f" | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | grep -cE '^\s+\[')): $("$OBJdump" -p "$f" | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | awk '{print $NF}' | grep -E '^Fs' | sort | tr '\n' ' ')"
 done

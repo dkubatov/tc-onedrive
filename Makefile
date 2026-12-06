@@ -5,13 +5,13 @@ CFLAGS  ?= -O2 -Wall -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 -DCJSON_HIDE_SYM
 LIBS     = -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lgdi32 -lole32
 SRC      = src/main.c src/setup.c src/graph.c src/auth.c src/util.c src/cJSON.c
 
-all: build/onedrive-x64.wfx build/onedrive-x86.wfx
+all: build/onedrive.wfx64 build/onedrive.wfx
 
-build/onedrive-x64.wfx: $(SRC) src/od.h inc/fsplugin.h src/onedrive.def
+build/onedrive.wfx64: $(SRC) src/od.h inc/fsplugin.h src/onedrive.def
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) src/onedrive.def -o $@ $(LIBS)
 
-build/onedrive-x86.wfx: $(SRC) src/od.h inc/fsplugin.h src/onedrive.def
+build/onedrive.wfx: $(SRC) src/od.h inc/fsplugin.h src/onedrive.def
 	@mkdir -p build
 	i686-w64-mingw32-gcc $(CFLAGS) $(SRC) src/onedrive.def -o $@ $(LIBS)
 

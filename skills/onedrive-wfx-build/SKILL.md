@@ -1,7 +1,14 @@
 # Скилл: сборка tc-onedrive (onedrive.wfx)
 
 Кросс-компиляция WFX-плагина из Linux или нативная сборка на Windows.
-Результат: `build/onedrive-x64.wfx` и `build/onedrive-x86.wfx`.
+Результат: `build/onedrive.wfx64` и `build/onedrive.wfx`.
+
+## Именование (критично)
+
+Total Commander определяет разрядность WFX-плагина **по расширению** (WFX SDK,
+64_bit_support.htm): `.wfx` — 32-битный, `.wfx64` — 64-битный; одно имя, один
+каталог. 64-битная DLL с именем `*.wfx` получает от TC ошибку «этот плагин только
+32-битный» — это не дефект DLL (LoadLibraryEx в PowerShell грузит её нормально).
 
 ## Linux (mingw-w64, основной путь)
 
@@ -35,10 +42,10 @@
    ```bash
    x86_64-w64-mingw32-gcc -O2 -Wall -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 \
      -Iinc -Isrc -Wl,--kill-at,--enable-stdcall-fixup,--exclude-all-symbols \
-     -shared -static-libgcc -s -o build/onedrive-x64.wfx \
+     -shared -static-libgcc -s -o build/onedrive.wfx64 \
      src/main.c src/graph.c src/auth.c src/util.c src/cJSON.c src/onedrive.def \
      -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lole32
-   i686-w64-mingw32-gcc ... -o build/onedrive-x86.wfx ...
+   i686-w64-mingw32-gcc ... -o build/onedrive.wfx ...
    ```
 
    - `--kill-at` — имена экспортов без декорации `@N` (так ищет TC);
@@ -58,7 +65,7 @@
 ```bash
 ./build.sh                                   # в конце печатает тип и экспорты
 OD=$(command -v x86_64-w64-mingw32-objdump || echo ../toolchain/root/usr/bin/x86_64-w64-mingw32-objdump)
-$OD -p build/onedrive-x64.wfx | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | awk '{print $NF}' | grep -E '^Fs' | sort
+$OD -p build/onedrive.wfx64 | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | awk '{print $NF}' | grep -E '^Fs' | sort
 ```
 
 Критерии готовности сборки:
@@ -66,7 +73,8 @@ $OD -p build/onedrive-x64.wfx | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p'
 2. Множество экспортов = содержимому `src/onedrive.def` (ровно 28, без
    `cJSON_*`, без пустых заглушек). Обязательны `FsInit(W)`, `FsFindFirst(W)`,
    `FsFindNext(W)`, `FsFindClose`, `FsGetDefRootName(W)`.
-3. `file build/*.wfx`: `PE32+ ... x86-64` и `PE32 ... Intel i386`.
+3. `file build/onedrive.wfx64` → `PE32+ ... x86-64`; `file build/onedrive.wfx` → `PE32 ... Intel i386`.
+6. Имена файлов: `onedrive.wfx` (PE32) и `onedrive.wfx64` (PE32+) — не наоборот.
 4. Импорты — только системные DLL: `KERNEL32 msvcrt ADVAPI32 SHELL32 USER32
    WINHTTP` (никаких libgcc/libwinpthread — они статичны).
 5. Ни одна W-функция не передаёт `WIN32_FIND_DATA` (typedef) в ANSI-прототип —
@@ -78,7 +86,7 @@ $OD -p build/onedrive-x64.wfx | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p'
 
 ```bash
 x86_64-w64-mingw32-gcc -O2 -Iinc -Isrc -o build/harness.exe tests/harness.c
-build/harness.exe build/onedrive-x64.wfx        # Windows: напрямую
+build/harness.exe build/onedrive.wfx64        # Windows: напрямую
 ```
 
 `tests/harness.c` грузит .wfx как Total Commander и проверяет: 28 экспортов, отсутствие
@@ -88,7 +96,7 @@ build/harness.exe build/onedrive-x64.wfx        # Windows: напрямую
 
 - **Linux без Windows**: Wine, распакованный из .deb без root — скрипт
   `wine/wine-run.sh` (вне репо, `/srv/work/tc_onedrive/wine/`), требует `TC_E2E` и т.п.
-  Запуск: `wine-run.sh 'Z:\...\build\harness.exe' 'Z:\...\build\onedrive-x64.wfx'`.
+  Запуск: `wine-run.sh 'Z:\...\build\harness.exe' 'Z:\...\build\onedrive.wfx64'`.
 - **E2E (реальный OneDrive)**: `TC_E2E=1` + `config.ini` с `ClientId`, `NoMessageBox=1`,
   `LogLevel=3`. Код устройства появляется в `plugin.log`; после входа harness создаёт
   `\tc_onedrive_harness_test`, гоняет файлы 12 КБ и 600 КБ (upload session), rename,
@@ -103,7 +111,7 @@ fail-fast при неверифицируемом ACL.
 
 ```bash
 cd build
-zip ../onedrive_wfx.zip onedrive-x64.wfx onedrive-x86.wfx ../README.md
+zip ../onedrive_wfx.zip onedrive.wfx64 onedrive.wfx ../README.md
 ```
 
 ## Типичные проблемы сборки
