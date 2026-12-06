@@ -7,9 +7,10 @@
  *
  * Примечание по синхронизации: все глобальные объекты инициализируются
  * лениво через INIT_ONCE; DllMain не используется (он принадлежит main.c),
- * поэтому thread-local буфер ошибок выделен через FlsAlloc — FLS-деструктор
- * автоматически освобождает буфер при завершении потока (эквивалент
- * TlsAlloc + DLL_THREAD_DETACH, без необходимости в DllMain).
+ * поэтому thread-local буфер ошибок выделен через FlsAlloc БЕЗ деструктора:
+ * FLS-колбэк вызывается при завершении любого потока, даже если DLL уже
+ * выгружена, что приводило бы к выполнению выгруженного кода (краш процесса).
+ * Буфер ~2 КБ на поток не освобождается — это осознанная плата за надёжность.
  */
 
 #include <windows.h>
@@ -103,6 +104,8 @@ static void od_cfg_init_impl(void)
                     L"ChunkSize", (INT)OD_DEFAULT_CHUNK_SIZE, g_cfg.ini_path);
                 g_cfg.log_level  = GetPrivateProfileIntW(L"onedrive",
                     L"LogLevel", OD_LOG_ERROR, g_cfg.ini_path);
+                g_cfg.no_msgbox  = GetPrivateProfileIntW(L"onedrive",
+                    L"NoMessageBox", 0, g_cfg.ini_path) != 0;
             }
         }
     }
@@ -177,15 +180,14 @@ void od_log(int level, const WCHAR* fmt, ...)
 /* ------------------------------------------------------------------ */
 /* Thread-local буфер последней ошибки (FLS: деструктор на выходе потока)*/
 /* ------------------------------------------------------------------ */
-static void WINAPI od_tls_free_cb(void* data)
-{
-    free(data);
-}
-
 static BOOL CALLBACK od_tls_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx)
 {
     (void)once; (void)param; (void)ctx;
-    g_tls_idx = FlsAlloc(od_tls_free_cb);
+    /* Без деструктора: Windows вызывает FLS-колбэк при завершении ЛЮБОГО потока,
+     * даже если DLL к этому моменту выгружена (FreeLibrary) -> выполнение
+     * выгруженного кода и краш процесса. Буфер ~2 КБ на поток — утечка
+     * пренебрежима, а корректность критична. */
+    g_tls_idx = FlsAlloc(NULL);
     return TRUE;
 }
 
@@ -895,7 +897,18 @@ static int od_http_core(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
         path[plen - 1] = 0;
     }
 
-    hc = WinHttpConnect(hs, uc.lpszHostName, uc.nPort, 0);
+    /* lpszHostName из WinHttpCrackUrl НЕ терминирован (длина — dwHostNameLength),
+     * а WinHttpConnect принимает только NUL-терминированную строку. */
+    WCHAR host[256];
+    if (!uc.lpszHostName || uc.dwHostNameLength == 0 ||
+        uc.dwHostNameLength >= (DWORD)(sizeof(host) / sizeof(host[0])) - 1) {
+        od_set_error(L"od_http: invalid host in URL");
+        goto cleanup;
+    }
+    memcpy(host, uc.lpszHostName, (size_t)uc.dwHostNameLength * sizeof(WCHAR));
+    host[uc.dwHostNameLength] = 0;
+
+    hc = WinHttpConnect(hs, host, uc.nPort, 0);
     if (!hc) {
         od_set_error(L"od_http: WinHttpConnect failed: %lu",
                      (unsigned long)GetLastError());
@@ -1163,9 +1176,16 @@ BOOL od_restrict_acl(const WCHAR* path)
     }
 
     DWORD len = 0;
-    if (!GetTokenInformation(htok, TokenUser, NULL, 0, &len) || len == 0) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: GetTokenInformation(size) failed: %lu",
-               (unsigned long)GetLastError());
+    /* Вызов с NULL-буфером по контракту возвращает FALSE + ERROR_INSUFFICIENT_BUFFER,
+     * сообщая нужный размер в len. Это нормальный путь, а не ошибка. */
+    if (!GetTokenInformation(htok, TokenUser, NULL, 0, &len)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) {
+            od_log(OD_LOG_ERROR, L"od_restrict_acl: GetTokenInformation(size) failed: %lu",
+                   (unsigned long)GetLastError());
+            goto done;
+        }
+    } else if (len == 0) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: GetTokenInformation(size) returned 0");
         goto done;
     }
     tu = (TOKEN_USER*)malloc(len);

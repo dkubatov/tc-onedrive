@@ -13,8 +13,11 @@ WFX-плагин, который показывает ваш OneDrive (личн�
   (`createUploadSession`) для больших файлов
 - Создание папок, удаление файлов и папок, переименование и перемещение
 - Фоновые передачи (BG_DOWNLOAD / BG_UPLOAD)
-- OAuth 2.0 Device Code Flow (RFC 8628): tenant `common`, то есть и личный
-  аккаунт Microsoft, и рабочие/школьные; refresh-токен хранится локально
+- OAuth 2.0 Device Code Flow (RFC 8628): tenant `common` — и личный аккаунт
+  Microsoft, и рабочие/школьные (нужна собственная регистрация приложения, см. ниже)
+- Токены на диске защищены DPAPI (привязка к пользователю Windows) и лежат в файле
+  с ACL «только текущий пользователь»; если ACL нельзя подтвердить — токены
+  хранятся только в памяти
 - 32- и 64-битные сборки (`onedrive-x86.wfx`, `onedrive-x64.wfx`)
 
 ## Установка
@@ -31,19 +34,41 @@ WFX-плагин, который показывает ваш OneDrive (личн�
 
 ## Конфигурация
 
-Файл `%APPDATA%\TCOneDrive\config.ini` (создаётся автоматически):
+Файл `%APPDATA%\TCOneDrive\config.ini` (создаётся автоматически), секция `[onedrive]`:
 
-| Ключ        | По умолчанию                  | Описание                                    |
-|-------------|-------------------------------|---------------------------------------------|
-| `ClientId`  | встроенный публичный          | Application (client) ID из Azure Portal     |
-| `Tenant`    | `common`                      | `common`, `consumers`, `organizations`, id  |
-| `DriveId`   | *(пусто)*                     | id конкретного drive (пусто = default)      |
-| `ChunkSize` | `5242880`                     | размер чанка upload-сессии, байт            |
+| Ключ            | По умолчанию | Описание                                          |
+|-----------------|--------------|---------------------------------------------------|
+| `ClientId`      | *(пусто)*    | **Обязателен.** Application (client) ID — см. ниже |
+| `Tenant`        | `common`     | `common`, `consumers`, `organizations` или id тенанта |
+| `DriveId`      | *(пусто)*    | id конкретного drive (пусто = default)            |
+| `ChunkSize`    | `5242880`    | размер чанка upload-сессии, байт                  |
+| `LogLevel`     | `1`          | 0 вык, 1 ошибки, 2 инфо, 3 отладка (`plugin.log`) |
+| `NoMessageBox` | `0`          | `1` — вход по коду без диалогового окна (headless; код пишется в `plugin.log`) |
 
-Если корпоративная политика заблокировала встроенный client_id — зарегистрируйте
-приложение в Azure Portal («Mobile and desktop applications» platform,
-public client), включите delegated permissions `Files.ReadWrite.All`,
-`User.Read`, `offline_access` и впишите `ClientId` в ini.
+### Регистрация приложения (ClientId) — 5 минут, бесплатно
+
+Публичного client_id, пригодного для стороннего приложения (device code flow +
+`Files.ReadWrite.All`), не существует: first-party приложения Microsoft не
+позволяют пользователю дать согласие на такие права. Поэтому нужен свой:
+
+1. Откройте https://aka.ms/msalappregistration → **New registration**.
+2. Name: `TC OneDrive`; **Supported account types**: *Accounts in any
+   organizational directory and personal Microsoft accounts*; Redirect URI: пусто → **Register**.
+3. Скопируйте **Application (client) ID** → это `ClientId`.
+4. **Authentication** → **Add a platform** → *Mobile and desktop applications* →
+   отметьте `https://login.microsoftonline.com/common/oauth2/nativeclient` → **Add**;
+   внизу включите **Allow public client flows: Yes** → **Save**.
+5. **API permissions** → **Add a permission** → Microsoft Graph → *Delegated* →
+   добавьте `Files.ReadWrite.All`, `User.Read` (`offline_access` уже есть) → **Add**.
+   Для рабочего тенанта без пользовательского согласия администратор нажимает
+   **Grant admin consent**.
+6. Впишите `ClientId` в `config.ini` (или создайте файл заранее):
+   ```ini
+   [onedrive]
+   ClientId=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+   ```
+
+Плагин без `ClientId` показывает эту инструкцию в окне ошибки вместо попытки входа.
 
 ## Хранимые данные
 

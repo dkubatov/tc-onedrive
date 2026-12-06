@@ -938,8 +938,19 @@ static WCHAR* device_login_locked(void)
         }
         ctx->text = t.p;   /* владение переходит потоку */
     }
+    /* Код входа не является секретом (действует минуты и требует действия
+     * пользователя); логируем для headless-сценариев и диагностики. */
+    od_log(OD_LOG_INFO, L"Device code: %ls (введите на %ls)", user_code, ver_uri);
+
+    if (g_cfg.no_msgbox) {
+        /* Headless-режим: окно не показываем, код — только в лог (выше). */
+        free(ctx->text);
+        ctx->text = NULL;
+        free(ctx);
+        ctx = NULL;
+    } else
     hthread = CreateThread(NULL, 0, msgbox_thread, ctx, 0, &tid);
-    if (hthread == NULL) {
+    if (ctx != NULL && hthread == NULL) {
         od_set_error(L"Не удалось создать окно входа (CreateThread)");
         free(ctx->text);
         ctx->text = NULL;
@@ -957,6 +968,7 @@ static WCHAR* device_login_locked(void)
     }
     {
         ULONGLONG deadline = GetTickCount64() + (ULONGLONG)expires_in * 1000ULL;
+        BOOL headless = FALSE;   /* окно входа показать не удалось — ждём ввод кода */
 
         for (;;) {
             if (GetTickCount64() >= deadline) {
@@ -1045,7 +1057,22 @@ static WCHAR* device_login_locked(void)
             memset(&resp, 0, sizeof(resp));
 
             /* Спим порциями по 250 мс, следя за окном: быстрый отклик на Cancel. */
+            if (hthread == NULL) {            /* headless: просто ждём интервал */
+                Sleep((DWORD)interval * 1000);
+                continue;
+            }
             if (!wait_msgbox_alive(hthread, (DWORD)interval * 1000)) {
+                /* Поток окна завершился. result==0 — окно вообще не было показано
+                 * (нет десктопа/дисплея): это не отмена, продолжаем ждать ввод кода.
+                 * IDOK — пользователь явно отказался. */
+                if (ctx->result == 0) {
+                    if (!headless) {
+                        headless = TRUE;
+                        od_log(OD_LOG_INFO, L"Окно входа не показано; ждём ввод кода (см. plugin.log)");
+                    }
+                    Sleep((DWORD)interval * 1000);
+                    continue;
+                }
                 od_set_error(L"Вход отменён пользователем");
                 break;
             }
@@ -1185,11 +1212,15 @@ int od_auth_init(void)
     }
 
     if (!od_restrict_acl(g_cfg.dir)) {
-        od_set_error(L"Не удалось ограничить и проверить ACL каталога %ls", g_cfg.dir);
-        od_log(OD_LOG_ERROR, L"auth init: небезопасный ACL каталога %ls", g_cfg.dir);
-        lstrcpynW(g_init_err, od_get_error(), 256);
-        InitOnceComplete(&g_auth_once, INIT_ONCE_INIT_FAILED, NULL);
-        return 0;
+        /* Не фатально: плагин работает, но токены на диск не пишутся и с диска
+         * не читаются (сессия только в памяти). Причина — например, не-NTFS или
+         * окружение без полноценной поддержки ACL. Запись дополнительно
+         * блокируется проверкой token_file_acl_ready() в save_tokens_locked(). */
+        od_log(OD_LOG_ERROR,
+               L"auth init: ACL каталога %ls не подтверждён — токены будут храниться "
+               L"только в памяти до выхода", g_cfg.dir);
+        InitOnceComplete(&g_auth_once, 0, NULL);
+        return 1;
     }
 
     EnterCriticalSection(&g_auth_cs);
@@ -1240,6 +1271,14 @@ WCHAR* od_auth_access_token(void)
     WCHAR* result;
     if (!od_auth_init())
         return NULL;   /* od_set_error заполнена */
+    if (g_cfg.client_id[0] == 0) {
+        od_set_error(L"ClientId не задан. Зарегистрируйте приложение в Microsoft Entra "
+                     L"(aka.ms/msalappregistration: «Accounts in any directory», "
+                     L"platform «Mobile and desktop applications», public client, "
+                     L"Files.ReadWrite.All + User.Read) и впишите ClientId в "
+                     L"%ls", g_cfg.ini_path);
+        return NULL;
+    }
     EnterCriticalSection(&g_auth_cs);
     result = access_token_locked();
     LeaveCriticalSection(&g_auth_cs);

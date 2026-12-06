@@ -72,6 +72,33 @@ $OD -p build/onedrive-x64.wfx | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p'
 5. Ни одна W-функция не передаёт `WIN32_FIND_DATA` (typedef) в ANSI-прототип —
    в ANSI-определениях явно `WIN32_FIND_DATAA` (см. `inc/fsplugin_h_guard_*.h`).
 
+## Тесты
+
+В репо нет юнит-тестов (код — Win32/WFX); проверка — динамическим harnessем:
+
+```bash
+x86_64-w64-mingw32-gcc -O2 -Iinc -Isrc -o build/harness.exe tests/harness.c
+build/harness.exe build/onedrive-x64.wfx        # Windows: напрямую
+```
+
+`tests/harness.c` грузит .wfx как Total Commander и проверяет: 28 экспортов, отсутствие
+заглушек, `FsGetDefRootNameW`, `FsInitW`, флаги background, устойчивость к NULL-хэндлам,
+отклонение `..`, аккуратный отказ операций без входа, `FsDisconnectW`. Ожидаемый
+результат: **16 passed, 0 failed**, код выхода 0, без page fault.
+
+- **Linux без Windows**: Wine, распакованный из .deb без root — скрипт
+  `wine/wine-run.sh` (вне репо, `/srv/work/tc_onedrive/wine/`), требует `TC_E2E` и т.п.
+  Запуск: `wine-run.sh 'Z:\...\build\harness.exe' 'Z:\...\build\onedrive-x64.wfx'`.
+- **E2E (реальный OneDrive)**: `TC_E2E=1` + `config.ini` с `ClientId`, `NoMessageBox=1`,
+  `LogLevel=3`. Код устройства появляется в `plugin.log`; после входа harness создаёт
+  `\tc_onedrive_harness_test`, гоняет файлы 12 КБ и 600 КБ (upload session), rename,
+  всё удаляет.
+
+Что harness уже ловил (регрессии стоит проверять после изменений в util/auth):
+`GetTokenInformation` size-вызов (ошибка 122 = норма), FLS-деструктор после
+`FreeLibrary` (краш на execute), `WinHttpCrackUrl.lpszHostName` без NUL (12007),
+fail-fast при неверифицируемом ACL.
+
 ## Упаковка релиза
 
 ```bash

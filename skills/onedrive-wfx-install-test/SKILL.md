@@ -5,6 +5,12 @@
 
 ## Установка
 
+**Предусловие:** зарегистрированное приложение Microsoft Entra и `ClientId` в
+`%APPDATA%\TCOneDrive\config.ini` (шаги — в README, «Регистрация приложения»).
+Без него плагин выдаёт инструкцию вместо входа: публичного client_id для
+device code + `Files.ReadWrite.All` не существует (first-party приложения не
+допускают согласия пользователя).
+
 1. Скопировать `onedrive-x64.wfx` (или x86 для 32-битного TC) в любую папку.
 2. Total Commander → Configuration → **File system plugins (FS)** → **Add** →
    выбрать .wfx. TC скопирует плагин и пропишет его в `wincmd.ini`.
@@ -38,12 +44,16 @@
 
 ## Типовые ошибки и действия
 
-- **«Не удалось получить device code»** — проверить интернет/прокси; у
-  бизнес-тенанта может быть заблокирован client_id → вписать свой в
-  `%APPDATA%\TCOneDrive\config.ini` (инструкция регистрации в README).
-- **Ошибка «Приложению запрещён доступ» (AADSTS)** — тенант блокирует
-  встроенное приложение; нужен собственный client_id или согласие
-  администратора.
+- **«ClientId не задан»** — впишите ClientId в `config.ini` (README).
+- **AADSTS700016 / unauthorized_client** — неверный ClientId или приложение не
+  поддерживает tenant `common` (проверить «Accounts in any directory»).
+- **AADSTS7000218 / «must be marked as mobile»** — не включён «Allow public client
+  flows» или нет платформы «Mobile and desktop applications».
+- **AADSTS65001 / consent** — нет согласия: пользователь подтверждает при входе или
+  администратор делает Grant admin consent; в личных аккаунтах — включить
+  `Files.ReadWrite.All` в API permissions.
+- **«first party application … not permitted to consent»** — используется чужой
+  first-party client_id (Azure CLI и т.п.): нужна собственная регистрация.
 - **401/ошибка входа после долгого простоя** — refresh-токен истёк;
   удалить `%APPDATA%\TCOneDrive\tokens.dat`, войти заново.
 - **Пустой листинг** — аккаунт без OneDrive (нет drive): проверить
@@ -54,6 +64,8 @@
 
 ## Отладка
 
-- Лог плагина: `%APPDATA%\TCOneDrive\plugin.log` (уровень задаётся ключом
-  `LogLevel=3` в config.ini; 0 = выключен).
+- Лог плагина: `%APPDATA%\TCOneDrive\plugin.log` (`LogLevel` 0–3 в config.ini).
+- Headless/без окна: `NoMessageBox=1` — код устройства пишется в `plugin.log`.
+- Токены на диске — DPAPI-шифр в `tokens.dat`; при переносе на другой профиль
+  пользователя/машину нужен новый вход. Открытый текст не принимается (re-login).
 - Лог TC: Configuration → Logging → включить «File system plugins».

@@ -36,9 +36,13 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 /* Конфигурация (util.c)                                               */
 /* ------------------------------------------------------------------ */
-/* Публичный client_id, используемый rclone (tenant common). Может быть заблокирован
- * политикой бизнес-тенанта — тогда задаётся свой в config.ini. */
-#define OD_DEFAULT_CLIENT_ID  L"b15665d9-eda6-4092-8539-0eec376afd59"
+/* Client_id по умолчанию ПУСТ: публичного client_id, пригодного для стороннего
+ * приложения с device code flow и Files.ReadWrite.All, не существует (first-party
+ * приложения Microsoft не допускают согласия пользователя на сторонние scope —
+ * AADSTS "first party application"). Требуется собственная регистрация приложения
+ * в Microsoft Entra (бесплатно, ~5 минут): см. README, раздел «Конфигурация».
+ * Плагин без ClientId выдаёт инструкцию вместо попытки входа. */
+#define OD_DEFAULT_CLIENT_ID  L""
 #define OD_DEFAULT_TENANT     L"common"
 #define OD_DEFAULT_CHUNK_SIZE (5u * 1024u * 1024u)       /* 5 MiB                   */
 #define OD_SIMPLE_UPLOAD_MAX  (4u * 1024u * 1024u)       /* PUT /content <= 4 MiB   */
@@ -49,6 +53,7 @@ typedef struct {
     WCHAR  drive_id[128];      /* пусто => использовать /me/drive         */
     DWORD  chunk_size;         /* размер чанка upload-сессии              */
     DWORD  log_level;          /* 0 off, 1 errors, 2 info, 3 debug         */
+    BOOL   no_msgbox;         /* NoMessageBox=1: device-code без окна (headless) */
     WCHAR  dir[MAX_PATH];      /* %APPDATA%\TCOneDrive                     */
     WCHAR  ini_path[MAX_PATH]; /* dir\config.ini                           */
     WCHAR  log_path[MAX_PATH]; /* dir\plugin.log                           */
