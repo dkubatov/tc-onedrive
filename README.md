@@ -47,9 +47,9 @@ public client), включите delegated permissions `Files.ReadWrite.All`,
 
 ## Хранимые данные
 
-Токены лежат в `%APPDATA%\TCOneDrive\tokens.dat` с ограниченным ACL (только
-текущий пользователь). Плагин НЕ отправляет токены куда-либо, кроме
-`login.microsoftonline.com` и `graph.microsoft.com`.
+Токены лежат в `%APPDATA%\TCOneDrive\tokens.dat`, защищены current-user DPAPI
+и ограниченным ACL (только текущий пользователь). Плагин НЕ отправляет токены
+куда-либо, кроме `login.microsoftonline.com` и `graph.microsoft.com`.
 
 ## Сборка
 
