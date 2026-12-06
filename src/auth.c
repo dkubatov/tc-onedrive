@@ -396,8 +396,7 @@ done:
     return (*stored != NULL) ? TRUE : FALSE;
 }
 
-static BOOL unprotect_token_from_storage(const WCHAR* stored, WCHAR** token,
-                                         BOOL* was_plaintext)
+static BOOL unprotect_token_from_storage(const WCHAR* stored, WCHAR** token)
 {
     DATA_BLOB encrypted;
     DATA_BLOB decrypted;
@@ -411,14 +410,12 @@ static BOOL unprotect_token_from_storage(const WCHAR* stored, WCHAR** token,
     const size_t prefix_chars = (sizeof(OD_TOK_DPAPI_PREFIX) / sizeof(WCHAR)) - 1;
 
     *token = NULL;
-    *was_plaintext = FALSE;
     if (wcsncmp(stored, OD_TOK_DPAPI_PREFIX, prefix_chars) != 0) {
-        plain = od_wcsdup(stored);       /* upgrade from the legacy format */
-        if (plain == NULL)
-            return FALSE;
-        *token = plain;
-        *was_plaintext = TRUE;
-        return TRUE;
+        /* Plaintext has no current-user integrity binding and may have been
+         * planted before the state directory was secured.  Reauthenticate
+         * instead of sealing an untrusted legacy credential with DPAPI. */
+        od_log(OD_LOG_ERROR, L"DPAPI: незащищённый сохранённый токен отклонён");
+        return FALSE;
     }
 
     hex_chars = wcslen(stored + prefix_chars);
@@ -1073,20 +1070,19 @@ cleanup:
 /* ------------------------------------------------------------------ */
 /* Загрузка токенов из INI (вызывается под g_auth_cs при init)         */
 /* ------------------------------------------------------------------ */
-static BOOL load_token_setting(const WCHAR* key, WCHAR** token, BOOL* legacy)
+static BOOL load_token_setting(const WCHAR* key, WCHAR** token)
 {
     BOOL ok;
     WCHAR* stored = read_token_value(key);
 
     *token = NULL;
-    *legacy = FALSE;
     if (stored == NULL)
         return FALSE;
     if (stored[0] == 0) {
         free(stored);
         return TRUE;
     }
-    ok = unprotect_token_from_storage(stored, token, legacy);
+    ok = unprotect_token_from_storage(stored, token);
     SecureZeroMemory(stored, (wcslen(stored) + 1) * sizeof(WCHAR));
     free(stored);
     return ok;
@@ -1094,8 +1090,6 @@ static BOOL load_token_setting(const WCHAR* key, WCHAR** token, BOOL* legacy)
 
 static BOOL load_tokens_locked(void)
 {
-    BOOL legacy_access = FALSE;
-    BOOL legacy_refresh = FALSE;
     DWORD attrs;
     DWORD err;
     WCHAR buf[4096];
@@ -1124,8 +1118,8 @@ static BOOL load_tokens_locked(void)
         return FALSE;
     }
 
-    if (!load_token_setting(OD_TOK_REFRESH, &refresh, &legacy_refresh) ||
-        !load_token_setting(OD_TOK_ACCESS, &access, &legacy_access)) {
+    if (!load_token_setting(OD_TOK_REFRESH, &refresh) ||
+        !load_token_setting(OD_TOK_ACCESS, &access)) {
         if (access != NULL) {
             SecureZeroMemory(access, (wcslen(access) + 1) * sizeof(WCHAR));
             free(access);
@@ -1150,8 +1144,6 @@ static BOOL load_tokens_locked(void)
     if (buf[0] != 0)
         g_expires_at = wdec_to_ull(buf);
 
-    if ((legacy_access || legacy_refresh) && !save_tokens_locked())
-        od_log(OD_LOG_ERROR, L"Не удалось перевести старые токены в формат DPAPI");
     log_token_debug(L"загружен access_token", g_access);
     log_token_debug(L"загружен refresh_token", g_refresh);
     return TRUE;
