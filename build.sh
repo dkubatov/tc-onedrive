@@ -53,7 +53,10 @@ find_toolchain() {
 
 find_toolchain
 
+# Версия в бинарнике (видна в plugin.log при загрузке): из тега git либо дата/коммит.
+ODVER=$(git describe --tags --always --dirty 2>/dev/null || date +%Y%m%d)
 CFLAGS=(-O2 -Wall -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 -DCJSON_HIDE_SYMBOLS -Iinc -Isrc
+        -DOD_VERSION=L\"$ODVER\"
         -Wl,--kill-at,--enable-stdcall-fixup,--exclude-all-symbols -shared -static-libgcc -s)
 LIBS=(-lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lgdi32 -lole32)
 SRC=(src/main.c src/setup.c src/graph.c src/auth.c src/util.c src/cJSON.c)

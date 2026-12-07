@@ -26,6 +26,10 @@
  * имя на WIN32_FIND_DATAA; W-функции заголовка явно используют WIN32_FIND_DATAW. */
 #include "fsplugin_h_guard_begin.h"
 #include "fsplugin.h"
+
+#ifndef OD_VERSION
+#define OD_VERSION L"dev"
+#endif
 #include "fsplugin_h_guard_end.h"
 /* MSCRT-semantics: %ls в wide-printf корректно при любой семантике mingw. */
 
