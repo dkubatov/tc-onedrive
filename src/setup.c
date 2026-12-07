@@ -1039,6 +1039,8 @@ int od_setup_run(HWND parent)
         ResetEvent(st->ev_worker_done);
 
     hwnd = od_create_wnd(parent, FALSE);
+    od_log(OD_LOG_INFO, L"setup: окно мастера: hwnd=0x%Ix, thread=%lu",
+           (UINT_PTR)hwnd, (unsigned long)GetCurrentThreadId());
     if (hwnd == NULL)
         return 0;           /* od_set_error уже заполнена */
 
@@ -1065,5 +1067,6 @@ int od_setup_run(HWND parent)
     if (st->worker_active)
         od_pump_wait(st->ev_worker_done);
 
+    od_log(OD_LOG_INFO, L"setup: мастер завершился, result=%d", st->result ? 1 : 0);
     return st->result ? 1 : 0;
 }

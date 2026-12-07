@@ -49,6 +49,44 @@ static const char* g_exports[] = {
     "FsRenMovFile","FsRenMovFileW","FsDisconnect","FsDisconnectW","FsStatusInfo","FsStatusInfoW",
     "FsGetBackgroundFlags","FsLastError","FsLastErrorW" };
 
+/* ---------- UI-тесты мастера (TC_UI=1; нужен дисплей — Windows или Wine+Xvfb) ---------- */
+static WCHAR g_ui_log[4096]; static int g_ui_fail = 0, g_ui_pass = 0;
+static int g_ui_children = 0, g_ui_edits = 0, g_ui_buttons = 0;
+static WCHAR g_ui_edit_text[256];
+static BOOL CALLBACK ui_enum_child(HWND h, LPARAM l)
+{
+    WCHAR cls[64]; (void)l; g_ui_children++;
+    GetClassNameW(h, cls, 64);
+    if (wcscmp(cls, L"Edit") == 0) { g_ui_edits++; GetWindowTextW(h, g_ui_edit_text, 256); }
+    else if (wcscmp(cls, L"Button") == 0) g_ui_buttons++;
+    return TRUE;
+}
+static void uilog(const WCHAR* m) { HANDLE h = CreateFileW(L"ui_test.log", FILE_APPEND_DATA, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL); if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, m, (DWORD)(wcslen(m)*2), &w, NULL); WriteFile(h, L"\n", 2, &w, NULL); CloseHandle(h); } wcscat(g_ui_log, m); wcscat(g_ui_log, L"\n"); }
+#define UICHECK(c, m) do { if (c) g_ui_pass++; else { g_ui_fail++; wcscat(g_ui_log, L"FAIL "); uilog(L"FAIL " m); } else uilog(m); } while (0)
+static DWORD WINAPI ui_thread(LPVOID p)
+{
+    HWND w; int i; DWORD t0 = GetTickCount(); (void)p;
+    for (i = 0; i < 60; i++) { w = FindWindowW(L"TCOneDriveSetupWnd", NULL); if (w) break; Sleep(100); }
+    UICHECK(w != NULL, L"wizard window created (class TCOneDriveSetupWnd)");
+    if (!w) return 0;
+    { WCHAR b[128]; wsprintfW(b, L"  hwnd=0x%Ix visible=%d", (UINT_PTR)w, IsWindowVisible(w)); uilog(b); }
+    Sleep(600);   /* дать время ShowWindow/UpdateWindow */
+    UICHECK(IsWindowVisible(w), L"wizard window is visible");
+    UICHECK(IsWindowEnabled(w), L"wizard window is enabled");
+    { RECT r; GetWindowRect(w, &r); UICHECK((r.right - r.left) > 300 && (r.bottom - r.top) > 200, L"wizard window has sane size");
+      wsprintfW(g_ui_log + wcslen(g_ui_log), L"  window %dx%d\n", r.right - r.left, r.bottom - r.top); }
+    g_ui_children = g_ui_edits = g_ui_buttons = 0; g_ui_edit_text[0] = 0;
+    EnumChildWindows(w, ui_enum_child, 0);
+    wsprintfW(g_ui_log + wcslen(g_ui_log), L"  children=%d edits=%d buttons=%d\n", g_ui_children, g_ui_edits, g_ui_buttons);
+    UICHECK(g_ui_edits >= 1, L"ClientId edit control present");
+    UICHECK(g_ui_buttons >= 3, L"wizard has buttons (connect/cancel/portal)");
+    PostMessageW(w, WM_CLOSE, 0, 0);
+    for (i = 0; i < 100 && IsWindow(w); i++) Sleep(50);
+    UICHECK(!IsWindow(w), L"wizard closes on WM_CLOSE");
+    wsprintfW(g_ui_log + wcslen(g_ui_log), L"  elapsed %lu ms\n", GetTickCount() - t0);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     HMODULE h; WCHAR root[64] = L""; WIN32_FIND_DATAW fd; HANDLE fh; WCHAR err[1024];
@@ -115,6 +153,7 @@ int main(int argc, char** argv)
 
     /* --- операции без авторизации: ожидаем аккуратный отказ + текст ошибки --- */
     SetLastError(0); err[0] = 0;
+    if (_wgetenv(L"TC_UI") != NULL) { HANDLE t = CreateThread(NULL, 0, ui_thread, NULL, 0, NULL); CloseHandle(t); Sleep(50); }
     fh = fFF(L"\\", &fd);
     { DWORD le = GetLastError(); fErr(err, 1024);
       printf("  FsFindFirstW('\\\\') -> %s, GetLastError=%lu, err='%ls'\n",
@@ -190,6 +229,12 @@ int main(int argc, char** argv)
         }
     }
 
+    if (_wgetenv(L"TC_UI") != NULL) {
+        Sleep(300);
+        wprintf(L"--- UI tests ---\n%ls", g_ui_log);
+        printf("UI RESULT: %d passed, %d failed\n", g_ui_pass, g_ui_fail);
+        g_fail += g_ui_fail; g_pass += g_ui_pass;
+    }
     FreeLibrary(h);
     printf("\nRESULT: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail;

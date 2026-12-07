@@ -103,7 +103,7 @@ static void od_cfg_init_impl(void)
                 g_cfg.chunk_size = GetPrivateProfileIntW(L"onedrive",
                     L"ChunkSize", (INT)OD_DEFAULT_CHUNK_SIZE, g_cfg.ini_path);
                 g_cfg.log_level  = GetPrivateProfileIntW(L"onedrive",
-                    L"LogLevel", OD_LOG_ERROR, g_cfg.ini_path);
+                    L"LogLevel", OD_LOG_INFO, g_cfg.ini_path);
                 g_cfg.no_msgbox  = GetPrivateProfileIntW(L"onedrive",
                     L"NoMessageBox", 0, g_cfg.ini_path) != 0;
             }
@@ -1160,17 +1160,59 @@ static BOOL od_acl_is_current_user_only(const WCHAR* path, PSID sid)
     }
     ZeroMemory(&info, sizeof(info));
     if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation) ||
-        info.AceCount != 1 || !GetAce(dacl, 0, (LPVOID*)&ace) || ace == NULL) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is not a single-entry allowlist");
+        info.AceCount == 0) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is empty/unreadable");
         goto done;
     }
-    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
-        !IsValidSid((PSID)&ace->SidStart) ||
-        !EqualSid((PSID)&ace->SidStart, sid) ||
-        (((ace->Mask & GENERIC_ALL) == 0) &&
-         ((ace->Mask & FILE_ALL_ACCESS) != FILE_ALL_ACCESS))) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL entry is not current-user Full Control");
-        goto done;
+    /* Windows может добавить в защищённый DACL служебные записи (SYSTEM,
+     * Administrators, CREATOR OWNER). Допустимо: наш Full Control + любые ACE,
+     * не дающие прав другим принципалам (SYSTEM/S-1-5-18 и Administrators/
+     * S-1-5-32-544 могут читать файл и так — они администрируют машину). */
+    {
+        /* SID в двоичном виде: S-1-5-18 (SYSTEM) и S-1-5-32-544 (Administrators) */
+        static const BYTE sid_system_authority[] = { 0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x05, 0x12,0x00,0x00,0x00 };
+        static const BYTE sid_admins[]           = { 0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x05, 0x20,0x00,0x00,0x00, 0x20,0x02,0x00,0x00 };
+        DWORD i;
+        BOOL user_full = FALSE;
+        for (i = 0; i < info.AceCount; i++) {
+            ACCESS_ALLOWED_ACE* a = NULL;
+            LPWSTR sidstr = NULL;
+            BOOL allowed_other = FALSE;
+            if (!GetAce(dacl, i, (LPVOID*)&a) || a == NULL) {
+                od_log(OD_LOG_ERROR, L"od_restrict_acl: GetAce(%lu) failed", (unsigned long)i);
+                goto done;
+            }
+            ConvertSidToStringSidW((PSID)&a->SidStart, &sidstr);
+            if (a->Header.AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                if (EqualSid((PSID)&a->SidStart, sid)) {
+                    if (((a->Mask & GENERIC_ALL) != 0) ||
+                        ((a->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS))
+                        user_full = TRUE;
+                } else if (EqualSid((PSID)&a->SidStart, (PSID)sid_system_authority) ||
+                           EqualSid((PSID)&a->SidStart, (PSID)sid_admins)) {
+                    /* привилегированные принципы ОС — не widening */
+                } else {
+                    allowed_other = TRUE;
+                }
+            } else if (a->Header.AceType == ACCESS_ALLOWED_COMPOUND_ACE_TYPE ||
+                       a->Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
+                allowed_other = TRUE;
+            }
+            od_log(OD_LOG_DEBUG, L"od_restrict_acl: ACE[%lu] type=%u flags=0x%x mask=0x%lx sid=%ls%ls",
+                   (unsigned long)i, (unsigned)a->Header.AceType, (unsigned)a->Header.AceFlags,
+                   (unsigned long)a->Mask, sidstr ? sidstr : L"?",
+                   allowed_other ? L" (WIDENING)" : L"");
+            if (sidstr) LocalFree(sidstr);
+            if (allowed_other) {
+                od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL grants access to another principal (ACE %lu)",
+                       (unsigned long)i);
+                goto done;
+            }
+        }
+        if (!user_full) {
+            od_log(OD_LOG_ERROR, L"od_restrict_acl: no Full Control ACE for current user");
+            goto done;
+        }
     }
     attrs = GetFileAttributesW(path);
     if (attrs == INVALID_FILE_ATTRIBUTES) {

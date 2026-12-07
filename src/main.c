@@ -264,9 +264,21 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
     if (gpath[0] == 0 && g_cfg.client_id[0] == 0) {
         od_log(OD_LOG_INFO, L"ClientId не задан — запуск мастера подключения");
         if (!od_setup_run(NULL)) {
-            od_set_error(L"Подключение OneDrive не настроено (мастер отменён). "
-                         L"ClientId задаётся в %ls", g_cfg.ini_path);
-            SetLastError(ERROR_CANCELLED);
+            const WCHAR* reason = od_get_error();
+            od_log(OD_LOG_ERROR, L"Мастер подключения не завершился: %ls", reason);
+            /* TC может не показать ошибку листинга корня — гарантируем видимый итог. */
+            {
+                WCHAR msg[1024];
+                swprintf(msg, 1024, L"Подключение OneDrive не настроено.\n\n"
+                         L"Чтобы войти в OneDrive, зарегистрируйте приложение Microsoft "
+                         L"(один раз, ~5 минут) и укажите его ClientId в мастере либо в файле:\n%ls",
+                         g_cfg.ini_path);
+                MessageBoxW(NULL, msg, L"Total Commander — OneDrive",
+                            MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+            }
+            od_set_error(L"Подключение OneDrive не настроено (мастер отменён: %ls). "
+                         L"ClientId задаётся в %ls", reason, g_cfg.ini_path);
+            SetLastError(ERROR_ACCESS_DENIED);
             return INVALID_HANDLE_VALUE;
         }
     }
