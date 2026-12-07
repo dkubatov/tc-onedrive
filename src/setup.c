@@ -49,6 +49,7 @@
 #define IDC_DONE      1008   /* «Готово»                                 */
 #define IDC_CANCEL    1009   /* «Отмена»                                 */
 #define IDC_URILINK   1010   /* static с URI (STN_CLICKED -> открыть)    */
+#define IDC_PORTAL_ALT 1011  /* запасной портал (entra.microsoft.com)    */
 
 /* Сообщения между потоками (спецификация мастера):
  *  WM_OD_RESULT: wparam = 1 успех / 0 ошибка-отмена  (worker -> окно)
@@ -64,7 +65,21 @@
 #define OD_TIMER_ID 1
 
 /* Регистрация приложения Microsoft (README, «Регистрация приложения») */
-#define OD_PORTAL_URL L"https://aka.ms/msalappregistration"
+/* Прямой адрес раздела «App registrations» (без aka.ms-редиректа: короткие ссылки
+ * бывают недоступны, и браузер уходит в поиск). */
+#define OD_PORTAL_URL L"https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
+#define OD_PORTAL_ALT L"https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
+
+/* Открывает URL; при отказе (нет ассоциации/ошибка) показывает ссылку для копирования. */
+static void od_open_url(HWND hwnd, const WCHAR* uri)
+{
+    HINSTANCE h = ShellExecuteW(hwnd, L"open", uri, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)h <= 32) {
+        WCHAR msg[1024];
+        swprintf(msg, 1024, L"Could not open the browser automatically. Copy this link manually:\n\n%ls", uri);
+        MessageBoxW(hwnd, msg, L"Total Commander - OneDrive", MB_OK | MB_ICONINFORMATION);
+    }
+}
 
 /* Смещения в cbWndExtra для шрифтов окна (HF_*): шрифты принадлежат
  * конкретному окну, а не g_st — окно может пересоздаваться много раз. */
@@ -119,15 +134,18 @@ typedef struct {
 
 /* Инструкция регистрации (5 шагов, README «Регистрация приложения»). */
 static const WCHAR* const g_instr[5] = {
-    L"1. На портале нажмите «New registration».",
-    L"2. Name: TC OneDrive. Supported account types: «Accounts in any organizational "
-      L"directory and personal Microsoft accounts». Redirect URI: пусто. Register.",
-    L"3. Скопируйте «Application (client) ID» — это ClientId, вставьте его в поле ниже.",
-    L"4. Authentication → Add a platform → Mobile and desktop applications → отметьте "
-      L"https://login.microsoftonline.com/common/oauth2/nativeclient; включите "
-      L"«Allow public client flows: Yes».",
+    L"1. Sign in to the portal with a work or school account and click \"New registration\". "
+      L"For personal OneDrive the app is still registered in an organization directory "
+      L"(create a free one on the portal via \"Create a tenant\"); the account type "
+      L"\"Accounts in any directory\" will then also admit personal accounts.",
+    L"2. Name: TC OneDrive. Supported account types: \"Accounts in any organizational "
+      L"directory and personal Microsoft accounts\". Redirect URI: leave empty. Register.",
+    L"3. Copy the \"Application (client) ID\" - this is your Client ID; paste it into the field below.",
+    L"4. Authentication > Add a platform > Mobile and desktop applications > tick "
+      L"https://login.microsoftonline.com/common/oauth2/nativeclient; enable "
+      L"\"Allow public client flows: Yes\".",
     L"5. API permissions → Add a permission → Microsoft Graph → Delegated → "
-      L"Files.ReadWrite.All и User.Read → Add a permission.",
+      L"Files.ReadWrite.All and User.Read > Add a permission.",
 };
 
 /* Tenant для combobox: индекс -> строка. */
@@ -316,11 +334,13 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
 
     /* --- Шаг 1: портал регистрации + раскрываемая инструкция --- */
     st->h_step1 = od_mk(hwnd, L"STATIC",
-        L"1. Зарегистрируйте приложение Microsoft — один раз, ~5 минут",
+        L"1. Register a Microsoft application - one time, about 5 minutes",
         WS_CHILD | WS_VISIBLE, 12, 10, 536, 20, 0);
-    st->h_portal = od_mk(hwnd, L"BUTTON", L"Открыть портал регистрации…",
+    st->h_portal = od_mk(hwnd, L"BUTTON", L"Open registration portal...",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 34, 220, 26, IDC_PORTAL);
-    st->h_details = od_mk(hwnd, L"BUTTON", L"Показать инструкцию",
+    (void)od_mk(hwnd, L"BUTTON", L"Alternate link (entra.microsoft.com)",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 240, 34, 250, 26, IDC_PORTAL_ALT);
+    st->h_details = od_mk(hwnd, L"BUTTON", L"Show instructions",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
         12, 68, 180, 20, IDC_DETAILS);
     for (i = 0; i < 5; i++) {
@@ -330,7 +350,7 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
 
     /* --- Шаг 2: ClientId + tenant + «Подключить» --- */
     st->h_step2 = od_mk(hwnd, L"STATIC",
-        L"2. Вставьте Application (client) ID",
+        L"2. Paste the Application (client) ID",
         WS_CHILD | WS_VISIBLE, 12, 242, 536, 20, 0);
     st->h_client = od_mk(hwnd, L"EDIT", g_cfg.client_id,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER |
@@ -343,17 +363,17 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     SendMessageW(st->h_tenant, CB_SETCURSEL,
                  (wcscmp(g_cfg.tenant, L"consumers") == 0) ? 1 :
                  (wcscmp(g_cfg.tenant, L"organizations") == 0) ? 2 : 0, 0);
-    st->h_connect = od_mk(hwnd, L"BUTTON", L"Подключить",
+    st->h_connect = od_mk(hwnd, L"BUTTON", L"Connect",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 296, 130, 28, IDC_CONNECT);
 
     /* --- Шаг 3: код устройства, URI входа, статус (скрыт до входа) --- */
-    st->h_step3 = od_mk(hwnd, L"STATIC", L"3. Войдите в аккаунт Microsoft",
+    st->h_step3 = od_mk(hwnd, L"STATIC", L"3. Sign in to your Microsoft account",
         WS_CHILD, 12, 242, 536, 20, 0);
     st->h_uri = od_mk(hwnd, L"STATIC", L"https://microsoft.com/devicelogin",
         WS_CHILD | SS_NOTIFY, 12, 266, 536, 20, IDC_URILINK);
-    st->h_openlogin = od_mk(hwnd, L"BUTTON", L"Открыть страницу входа",
+    st->h_openlogin = od_mk(hwnd, L"BUTTON", L"Open sign-in page",
         WS_CHILD | WS_TABSTOP, 12, 290, 220, 26, IDC_OPENLOGIN);
-    st->h_codelabel = od_mk(hwnd, L"STATIC", L"Код устройства:",
+    st->h_codelabel = od_mk(hwnd, L"STATIC", L"Device code:",
         WS_CHILD, 12, 326, 536, 20, 0);
     st->h_code = od_mk(hwnd, L"STATIC", L"",
         WS_CHILD | SS_CENTER, 12, 346, 536, 44, 0);
@@ -361,13 +381,13 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
         WS_CHILD | SS_EDITCONTROL, 12, 396, 536, 44, 0);
     st->h_cfg = od_mk(hwnd, L"STATIC", L"",
         WS_CHILD, 12, 444, 536, 20, 0);
-    st->h_retry = od_mk(hwnd, L"BUTTON", L"Повторить",
+    st->h_retry = od_mk(hwnd, L"BUTTON", L"Retry",
         WS_CHILD | WS_TABSTOP, 12, 472, 110, 28, IDC_RETRY);
-    st->h_done = od_mk(hwnd, L"BUTTON", L"Готово",
+    st->h_done = od_mk(hwnd, L"BUTTON", L"Done",
         WS_CHILD | WS_TABSTOP, 12, 472, 110, 28, IDC_DONE);
 
     /* --- Отмена — в обоих режимах --- */
-    st->h_cancel = od_mk(hwnd, L"BUTTON", L"Отмена",
+    st->h_cancel = od_mk(hwnd, L"BUTTON", L"Cancel",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 450, 472, 98, 28, IDC_CANCEL);
 
     /* Шрифты */
@@ -420,7 +440,7 @@ static void od_enter_step3(HWND hwnd, OD_SETUP_STATE* st)
 
     st->phase = 1;
     st->status_error = 0;
-    SetWindowTextW(st->h_status, L"Получение кода устройства…");
+    SetWindowTextW(st->h_status, L"Requesting device code...");
     (void)hwnd;
 }
 
@@ -452,7 +472,7 @@ static void od_apply_code(HWND hwnd, OD_SETUP_STATE* st,
     KillTimer(hwnd, OD_TIMER_ID);
     st->secs_left = mins * 60;
     st->status_error = 0;
-    wsprintfW(buf, L"Ожидание входа… осталось %d мин", mins);
+    wsprintfW(buf, L"Waiting for sign-in... %d min left", mins);
     SetWindowTextW(st->h_status, buf);
     SetTimer(hwnd, OD_TIMER_ID, 1000, NULL);
 
@@ -468,7 +488,7 @@ static void od_open_login_uri(HWND hwnd, OD_SETUP_STATE* st)
 
     lstrcpynW(uri, st->cur_uri, (int)(sizeof(uri) / sizeof(WCHAR)));
     if (uri[0] != L'\0')
-        ShellExecuteW(hwnd, L"open", uri, NULL, NULL, SW_SHOWNORMAL);
+        od_open_url(hwnd, uri);
 }
 
 /* ------------------------------------------------------------------ */
@@ -510,7 +530,7 @@ static void od_start_worker(HWND hwnd, OD_SETUP_STATE* st)
     } else {
         st->worker_active = FALSE;
         st->status_error = 1;
-        SetWindowTextW(st->h_status, L"Не удалось запустить поток входа");
+        SetWindowTextW(st->h_status, L"Could not start the sign-in thread");
         od_log(OD_LOG_ERROR, L"setup: CreateThread failed: %lu",
                (unsigned long)GetLastError());
     }
@@ -531,7 +551,7 @@ static void od_on_connect(HWND hwnd, OD_SETUP_STATE* st)
     if (!od_valid_guid(cid)) {
         st->status_error = 1;
         SetWindowTextW(st->h_status,
-            L"ClientId должен быть GUID вида 12345678-abcd-1234-1234-1234567890123");
+            L"Client ID must be a GUID like 12345678-abcd-1234-1234-1234567890123");
         SetFocus(st->h_client);
         return;
     }
@@ -544,7 +564,7 @@ static void od_on_connect(HWND hwnd, OD_SETUP_STATE* st)
         SetWindowTextW(st->h_status, od_get_error());
         return;
     }
-    od_log(OD_LOG_INFO, L"setup: ClientId сохранён, запускаем вход");
+    od_log(OD_LOG_INFO, L"setup: Client ID saved, starting sign-in");
 
     od_enter_step3(hwnd, st);
     od_start_worker(hwnd, st);
@@ -558,7 +578,7 @@ static void od_on_retry(HWND hwnd, OD_SETUP_STATE* st)
     ShowWindow(st->h_retry, SW_HIDE);
     ShowWindow(st->h_cancel, SW_SHOWNORMAL);
     EnableWindow(st->h_cancel, TRUE);
-    SetWindowTextW(st->h_status, L"Повторная попытка входа…");
+    SetWindowTextW(st->h_status, L"Retrying sign-in...");
     od_start_worker(hwnd, st);
 }
 
@@ -571,7 +591,7 @@ static void od_on_cancel(HWND hwnd, OD_SETUP_STATE* st)
         /* worker ещё работает: пометить отмену, дождаться WM_OD_RESULT */
         st->cancel_req = TRUE;
         st->status_error = 0;
-        SetWindowTextW(st->h_status, L"Отмена…");
+        SetWindowTextW(st->h_status, L"Cancelling...");
         EnableWindow(st->h_cancel, FALSE);
     } else {
         /* worker нет (шаги 1-2, режим B — вход в чужом потоке, результат) */
@@ -624,7 +644,7 @@ static HWND od_create_wnd(HWND parent, int mode_b)
     LeaveCriticalSection(&st->cs);
 
     hwnd = CreateWindowExW(ex, (LPCWSTR)MAKEINTATOM(g_cls),
-                           L"Подключение OneDrive — Total Commander",
+                           L"OneDrive - Total Commander",
                            style, CW_USEDEFAULT, CW_USEDEFAULT,
                            r.right - r.left, r.bottom - r.top,
                            parent, NULL, GetModuleHandleW(NULL),
@@ -669,8 +689,10 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
             break;
         switch (id) {
         case IDC_PORTAL:
-            ShellExecuteW(hwnd, L"open", OD_PORTAL_URL, NULL, NULL,
-                          SW_SHOWNORMAL);
+            od_open_url(hwnd, OD_PORTAL_URL);
+            return 0;
+        case IDC_PORTAL_ALT:
+            od_open_url(hwnd, OD_PORTAL_ALT);
             return 0;
         case IDC_URILINK:
             if (code == STN_CLICKED)
@@ -707,10 +729,10 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
             WCHAR buf[128];
             st->secs_left--;
             if (st->secs_left > 0)
-                wsprintfW(buf, L"Ожидание входа… осталось %d мин",
+                wsprintfW(buf, L"Waiting for sign-in... %d min left",
                           (st->secs_left + 59) / 60);
             else
-                lstrcpynW(buf, L"Срок действия кода истёк", 128);
+                lstrcpynW(buf, L"Device code expired", 128);
             SetWindowTextW(st->h_status, buf);
         }
         return 0;
@@ -739,8 +761,8 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
             st->phase = 2;
             st->result = TRUE;
             st->status_error = 0;
-            SetWindowTextW(st->h_status, L"Готово! OneDrive подключён.");
-            wsprintfW(buf, L"Конфигурация: %s", g_cfg.ini_path);
+            SetWindowTextW(st->h_status, L"Done! OneDrive is connected.");
+            wsprintfW(buf, L"Configuration: %s", g_cfg.ini_path);
             SetWindowTextW(st->h_cfg, buf);
             ShowWindow(st->h_cfg, SW_SHOW);
             ShowWindow(st->h_retry, SW_HIDE);
@@ -836,7 +858,7 @@ static DWORD WINAPI od_wnd_thread(LPVOID param)
             DispatchMessageW(&msg);
         }
     } else {
-        od_log(OD_LOG_ERROR, L"setup: окно кода не создано");
+        od_log(OD_LOG_ERROR, L"setup: code window not created");
     }
     free(arg);
     SetEvent(g_st.ev_wnd_gone);
@@ -872,7 +894,7 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
     /* Окно уже есть (режим A или retry режима B): только обновить его. */
     m = (OD_CODE_MSG*)malloc(sizeof(*m));
     if (m == NULL) {
-        od_set_error(L"setup: нет памяти для кода входа");
+        od_set_error(L"setup: out of memory for sign-in code");
         return 0;
     }
     m->code = od_dup_w((user_code != NULL) ? user_code : L"");
@@ -881,7 +903,7 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
         free(m->code);
         free(m->uri);
         free(m);
-        od_set_error(L"setup: нет памяти для кода входа");
+        od_set_error(L"setup: out of memory for sign-in code");
         return 0;
     }
     m->expires_min = mins;
@@ -893,7 +915,7 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
     LeaveCriticalSection(&st->cs);
 
     if (posted) {
-        od_log(OD_LOG_DEBUG, L"setup: код отправлен в окно мастера");
+        od_log(OD_LOG_DEBUG, L"setup: code sent to wizard window");
         return 1;
     }
     free(m->code);
@@ -907,7 +929,7 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
 
         arg = (OD_WND_ARG*)malloc(sizeof(*arg));
         if (arg == NULL) {
-            od_set_error(L"setup: нет памяти для окна кода");
+            od_set_error(L"setup: out of memory for code window");
             return 0;
         }
         lstrcpynW(arg->code, (user_code != NULL) ? user_code : L"",
@@ -923,7 +945,7 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
         h = CreateThread(NULL, 0, od_wnd_thread, arg, 0, NULL);
         if (h == NULL) {
             free(arg);
-            od_set_error(L"setup: CreateThread окна: %lu",
+            od_set_error(L"setup: code window CreateThread failed: %lu",
                          (unsigned long)GetLastError());
             return 0;
         }
@@ -1039,7 +1061,7 @@ int od_setup_run(HWND parent)
         ResetEvent(st->ev_worker_done);
 
     hwnd = od_create_wnd(parent, FALSE);
-    od_log(OD_LOG_INFO, L"setup: окно мастера: hwnd=0x%Ix, thread=%lu",
+    od_log(OD_LOG_INFO, L"setup: wizard window: hwnd=0x%Ix, thread=%lu",
            (UINT_PTR)hwnd, (unsigned long)GetCurrentThreadId());
     if (hwnd == NULL)
         return 0;           /* od_set_error уже заполнена */
@@ -1067,6 +1089,6 @@ int od_setup_run(HWND parent)
     if (st->worker_active)
         od_pump_wait(st->ev_worker_done);
 
-    od_log(OD_LOG_INFO, L"setup: мастер завершился, result=%d", st->result ? 1 : 0);
+    od_log(OD_LOG_INFO, L"setup: wizard finished, result=%d", st->result ? 1 : 0);
     return st->result ? 1 : 0;
 }

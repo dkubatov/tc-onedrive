@@ -312,13 +312,13 @@ static void set_token_error(int status, const cJSON* root)
     WCHAR* wcode = ((je != NULL) && cJSON_IsString(je)) ? od_utf8_to_wide_alloc(je->valuestring) : NULL;
     WCHAR* wdesc = ((jd != NULL) && cJSON_IsString(jd)) ? od_utf8_to_wide_alloc(jd->valuestring) : NULL;
     if ((wcode != NULL) && (wdesc != NULL))
-        od_set_error(L"Ошибка авторизации (HTTP %d, %ls): %ls", status, wcode, wdesc);
+        od_set_error(L"Authorization error (HTTP %d, %ls): %ls", status, wcode, wdesc);
     else if (wdesc != NULL)
-        od_set_error(L"Ошибка авторизации (HTTP %d): %ls", status, wdesc);
+        od_set_error(L"Authorization error (HTTP %d): %ls", status, wdesc);
     else if (wcode != NULL)
-        od_set_error(L"Ошибка авторизации (HTTP %d, %ls)", status, wcode);
+        od_set_error(L"Authorization error (HTTP %d, %ls)", status, wcode);
     else
-        od_set_error(L"Ошибка авторизации (HTTP %d)", status);
+        od_set_error(L"Authorization error (HTTP %d)", status);
     free(wcode);
     free(wdesc);
 }
@@ -600,19 +600,19 @@ static BOOL apply_token_json(const cJSON* root)
     int expires_in;
 
     if (!cJSON_IsString(ja) || !cJSON_IsNumber(je)) {
-        od_set_error(L"Ответ авторизации без access_token/expires_in");
+        od_set_error(L"Authorization response without access_token/expires_in");
         return FALSE;
     }
     acc = od_utf8_to_wide_alloc(ja->valuestring);
     if (acc == NULL) {
-        od_set_error(L"Не хватает памяти для токена");
+        od_set_error(L"Out of memory for token");
         return FALSE;
     }
     if (cJSON_IsString(jr)) {
         ref = od_utf8_to_wide_alloc(jr->valuestring);
         if (ref == NULL) {
             free(acc);
-            od_set_error(L"Не хватает памяти для токена");
+            od_set_error(L"Out of memory for token");
             return FALSE;
         }
     }
@@ -669,7 +669,7 @@ typedef struct {
 static DWORD WINAPI msgbox_thread(LPVOID param)
 {
     MSGCTX* ctx = (MSGCTX*)param;
-    int r = MessageBoxW(NULL, ctx->text, L"Total Commander — OneDrive",
+    int r = MessageBoxW(NULL, ctx->text, L"Total Commander - OneDrive",
                         MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     ctx->result = r;
     free(ctx->text);
@@ -733,14 +733,14 @@ static int builtin_show_code(void* vctx, const WCHAR* user_code,
     if (!c->headless) {
         int_to_wdec(expires_min, mins, 16);
         ok = wbuf_init(&t) &&
-             wbuf_appends(&t, L"Вход в OneDrive\n\nБраузер должен открыться автоматически. Если этого не произошло:\n") &&
-             wbuf_appends(&t, L"1. Откройте в браузере: ") &&
+             wbuf_appends(&t, L"Sign in to OneDrive\n\nYour browser should open automatically. If it does not:\n") &&
+             wbuf_appends(&t, L"1. Open in your browser: ") &&
              wbuf_appends(&t, verification_uri) &&
-             wbuf_appends(&t, L"\n2. Введите код: ") &&
+             wbuf_appends(&t, L"\n2. Enter the code: ") &&
              wbuf_appends(&t, user_code) &&
-             wbuf_appends(&t, L"\n\n(Код действителен ") &&
+             wbuf_appends(&t, L"\n\n(The code is valid for ") &&
              wbuf_appends(&t, mins) &&
-             wbuf_appends(&t, L" мин)\n\nЭто окно закроется само после входа.\nНажмите OK, чтобы отменить вход.");
+             wbuf_appends(&t, L" min)\n\nThis window closes automatically after sign-in.\nClick OK to cancel.");
         if (!ok) {
             wbuf_free(&t);
             od_log(OD_LOG_ERROR, L"Не хватает памяти для текста окна входа; продолжаем headless");
@@ -857,7 +857,7 @@ static int try_refresh_locked(void)
     int rc = 0;
 
     if (!auth_endpoint(url, 192, L"/oauth2/v2.0/token")) {
-        od_set_error(L"Не хватает памяти для URL token endpoint");
+        od_set_error(L"Out of memory for URL token endpoint");
         return 0;
     }
     if (!form_init(&f) ||
@@ -866,13 +866,13 @@ static int try_refresh_locked(void)
         !form_add(&f, L"refresh_token", g_refresh) ||
         !form_add(&f, L"scope", OD_AUTH_SCOPE)) {
         form_free(&f);
-        od_set_error(L"Не хватает памяти для запроса обновления токена");
+        od_set_error(L"Out of memory for token refresh request");
         return 0;
     }
     body = form_body(&f);
     form_free(&f);
     if (body == NULL) {
-        od_set_error(L"Не хватает памяти для запроса обновления токена");
+        od_set_error(L"Out of memory for token refresh request");
         return 0;
     }
 
@@ -901,7 +901,7 @@ static int try_refresh_locked(void)
             if (apply_token_json(root))
                 rc = 1;            /* иначе ошибка уже установлена в apply_token_json */
         } else {
-            od_set_error(L"Некорректный JSON в ответе token endpoint");
+            od_set_error(L"Invalid JSON in response from token endpoint");
         }
     } else {
         const cJSON* je;
@@ -945,26 +945,26 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
     /* Контракт требует show_code/wait (done может быть NULL); защитимся
      * от некорректного внешнего UI — ошибка вместо краха в TC. */
     if ((ui->show_code == NULL) || (ui->wait == NULL)) {
-        od_set_error(L"UI авторизации задан некорректно (нет show_code/wait)");
+        od_set_error(L"Auth UI is misconfigured (no show_code/wait)");
         return NULL;
     }
 
     /* --- 1. POST /devicecode --- */
     if (!auth_endpoint(url, 192, L"/oauth2/v2.0/devicecode")) {
-        od_set_error(L"Не хватает памяти для URL devicecode endpoint");
+        od_set_error(L"Out of memory for URL devicecode endpoint");
         return NULL;
     }
     if (!form_init(&f) ||
         !form_add(&f, L"client_id", g_cfg.client_id) ||
         !form_add(&f, L"scope", OD_AUTH_SCOPE)) {
         form_free(&f);
-        od_set_error(L"Не хватает памяти для запроса кода входа");
+        od_set_error(L"Out of memory for device code request");
         return NULL;
     }
     body = form_body(&f);
     form_free(&f);
     if (body == NULL) {
-        od_set_error(L"Не хватает памяти для запроса кода входа");
+        od_set_error(L"Out of memory for device code request");
         return NULL;
     }
 
@@ -996,7 +996,7 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
     }
     root = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
     if (root == NULL) {
-        od_set_error(L"Некорректный JSON в ответе devicecode endpoint");
+        od_set_error(L"Invalid JSON in response from devicecode endpoint");
         od_http_free(&resp);
         return NULL;
     }
@@ -1023,7 +1023,7 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
 
     if ((device_code == NULL) || (device_code[0] == 0) ||
         (user_code == NULL) || (user_code[0] == 0)) {
-        od_set_error(L"Ответ devicecode endpoint без device_code/user_code");
+        od_set_error(L"Devicecode endpoint response without device_code/user_code");
         goto cleanup;
     }
     if ((ver_uri == NULL) || (ver_uri[0] == 0)) {
@@ -1038,13 +1038,13 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
 
     /* --- 2. Показ кода через активный UI (браузер открывает сам UI) --- */
     if (!ui->show_code(ui->ctx, user_code, ver_uri, expires_in / 60)) {
-        od_set_error(L"Вход отменён пользователем");
+        od_set_error(L"Sign-in cancelled by user");
         goto cleanup;
     }
 
     /* --- 3. Polling token endpoint --- */
     if (!auth_endpoint(url, 192, L"/oauth2/v2.0/token")) {
-        od_set_error(L"Не хватает памяти для URL token endpoint");
+        od_set_error(L"Out of memory for URL token endpoint");
         goto cleanup;
     }
     {
@@ -1052,7 +1052,7 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
 
         for (;;) {
             if (GetTickCount64() >= deadline) {
-                od_set_error(L"Время ожидания входа истекло");
+                od_set_error(L"Sign-in timed out");
                 break;
             }
 
@@ -1061,13 +1061,13 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
                 !form_add(&f, L"client_id", g_cfg.client_id) ||
                 !form_add(&f, L"device_code", device_code)) {
                 form_free(&f);
-                od_set_error(L"Не хватает памяти для запроса токена");
+                od_set_error(L"Out of memory for token request");
                 break;
             }
             body = form_body(&f);
             form_free(&f);
             if (body == NULL) {
-                od_set_error(L"Не хватает памяти для запроса токена");
+                od_set_error(L"Out of memory for token request");
                 break;
             }
 
@@ -1095,14 +1095,14 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
                     if (apply_token_json(root)) {
                         result = od_wcsdup(g_access);
                         if (result == NULL)
-                            od_set_error(L"Не хватает памяти для токена");
+                            od_set_error(L"Out of memory for token");
                         else
                             od_log(OD_LOG_INFO, L"Вход выполнен (device code flow)");
                     }   /* иначе ошибка уже установлена в apply_token_json */
                     cJSON_Delete(root);
                     root = NULL;
                 } else {
-                    od_set_error(L"Некорректный JSON в ответе token endpoint");
+                    od_set_error(L"Invalid JSON in response from token endpoint");
                 }
                 od_http_free(&resp);
                 memset(&resp, 0, sizeof(resp));
@@ -1138,7 +1138,7 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
 
             /* Ждём интервал через активный UI (отмена входа -> 0). */
             if (!ui->wait(ui->ctx, (DWORD)interval * 1000)) {
-                od_set_error(L"Вход отменён пользователем");
+                od_set_error(L"Sign-in cancelled by user");
                 break;
             }
         }
@@ -1194,17 +1194,17 @@ static BOOL load_tokens_locked(void)
         err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
             return TRUE;
-        od_set_error(L"Не удалось проверить tokens.dat (код %lu)",
+        od_set_error(L"Could not verify tokens.dat (error %lu)",
                      (unsigned long)err);
         return FALSE;
     }
     if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
-        od_set_error(L"tokens.dat не является обычным файлом");
+        od_set_error(L"tokens.dat is not a regular file");
         return FALSE;
     }
     /* Never read credentials until retained/inherited grants are gone. */
     if (!od_restrict_acl(g_cfg.token_path)) {
-        od_set_error(L"Не удалось ограничить и проверить ACL tokens.dat");
+        od_set_error(L"Could not restrict and verify ACL of tokens.dat");
         return FALSE;
     }
 
@@ -1265,8 +1265,8 @@ int od_auth_init(void)
 
     dir_err = SHCreateDirectoryExW(NULL, g_cfg.dir, NULL);
     if ((dir_err != ERROR_SUCCESS) && (dir_err != ERROR_ALREADY_EXISTS)) {
-        od_set_error(L"Не удалось создать каталог %ls (код %d)", g_cfg.dir, dir_err);
-        od_log(OD_LOG_ERROR, L"auth init: каталог %ls не создан (код %d)", g_cfg.dir, dir_err);
+        od_set_error(L"Could not create directory %ls (error %d)", g_cfg.dir, dir_err);
+        od_log(OD_LOG_ERROR, L"auth init: каталог %ls не создан (error %d)", g_cfg.dir, dir_err);
         lstrcpynW(g_init_err, od_get_error(), 256);
         /* Помечаем INIT_ONCE_FAILED: ожидающие потоки разблокируются,
          * последующие вызовы fail fast. Повторной попытки INIT_ONCE не даёт. */
@@ -1280,7 +1280,7 @@ int od_auth_init(void)
          * окружение без полноценной поддержки ACL. Запись дополнительно
          * блокируется проверкой token_file_acl_ready() в save_tokens_locked(). */
         od_log(OD_LOG_ERROR,
-               L"auth init: ACL каталога %ls не подтверждён — токены будут храниться "
+               L"auth init: ACL каталога %ls не подтверждён - токены будут храниться "
                L"только в памяти до выхода", g_cfg.dir);
         InitOnceComplete(&g_auth_once, 0, NULL);
         return 1;
@@ -1307,7 +1307,7 @@ static WCHAR* access_token_locked(void)
     if ((g_access != NULL) && (g_expires_at > now + OD_AUTH_MARGIN_100NS)) {
         WCHAR* tok = od_wcsdup(g_access);
         if (tok == NULL)
-            od_set_error(L"Не хватает памяти для токена");
+            od_set_error(L"Out of memory for token");
         else
             od_log(OD_LOG_DEBUG, L"access_token валиден (из памяти)");
         return tok;
@@ -1318,7 +1318,7 @@ static WCHAR* access_token_locked(void)
         if (rc == 1) {
             WCHAR* tok = od_wcsdup(g_access);
             if (tok == NULL)
-                od_set_error(L"Не хватает памяти для токена");
+                od_set_error(L"Out of memory for token");
             return tok;
         }
         if (rc == 0)
@@ -1329,7 +1329,7 @@ static WCHAR* access_token_locked(void)
     {
         OD_AUTH_UI ui;
         if (!auth_ui_copy(&ui)) {
-            od_set_error(L"Не хватает памяти для UI входа");
+            od_set_error(L"Out of memory for sign-in UI");
             return NULL;
         }
         return device_login_locked(&ui);
@@ -1342,10 +1342,10 @@ WCHAR* od_auth_access_token(void)
     if (!od_auth_init())
         return NULL;   /* od_set_error заполнена */
     if (g_cfg.client_id[0] == 0) {
-        od_set_error(L"ClientId не задан. Зарегистрируйте приложение в Microsoft Entra "
-                     L"(aka.ms/msalappregistration: «Accounts in any directory», "
-                     L"platform «Mobile and desktop applications», public client, "
-                     L"Files.ReadWrite.All + User.Read) и впишите ClientId в "
+        od_set_error(L"Client ID is not set. Register an application in Microsoft Entra "
+                     L"(aka.ms/msalappregistration: \"Accounts in any directory\", "
+                     L"platform \"Mobile and desktop applications\", public client, "
+                     L"Files.ReadWrite.All + User.Read) and enter its Client ID in "
                      L"%ls", g_cfg.ini_path);
         return NULL;
     }
@@ -1377,17 +1377,17 @@ int od_auth_login(void)
     if (!od_auth_init())
         return 0;   /* od_set_error заполнена */
     if (g_cfg.client_id[0] == 0) {
-        od_set_error(L"ClientId не задан. Зарегистрируйте приложение в Microsoft Entra "
-                     L"(aka.ms/msalappregistration: «Accounts in any directory», "
-                     L"platform «Mobile and desktop applications», public client, "
-                     L"Files.ReadWrite.All + User.Read) и впишите ClientId в "
+        od_set_error(L"Client ID is not set. Register an application in Microsoft Entra "
+                     L"(aka.ms/msalappregistration: \"Accounts in any directory\", "
+                     L"platform \"Mobile and desktop applications\", public client, "
+                     L"Files.ReadWrite.All + User.Read) and enter its Client ID in "
                      L"%ls", g_cfg.ini_path);
         return 0;
     }
     EnterCriticalSection(&g_auth_cs);
     if (!auth_ui_copy(&ui)) {
         LeaveCriticalSection(&g_auth_cs);
-        od_set_error(L"Не хватает памяти для UI входа");
+        od_set_error(L"Out of memory for sign-in UI");
         return 0;
     }
     token = device_login_locked(&ui);

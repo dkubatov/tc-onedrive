@@ -270,7 +270,7 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
     /* Нет ClientId — запускаем мастер подключения (один простой диалог:
      * портал регистрации, вставка ID, вход по коду). Только для корня. */
     if (gpath[0] == 0 && g_cfg.client_id[0] == 0) {
-        od_log(OD_LOG_INFO, L"ClientId не задан — запуск мастера подключения");
+        od_log(OD_LOG_INFO, L"ClientId не задан - запуск мастера подключения");
         if (!od_setup_run(NULL)) {
             /* od_get_error() указывает на TLS-буфер, в который пишет od_set_error:
              * копируем, иначе форматирование поверх аргумента даёт мусор. */
@@ -280,15 +280,15 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
             /* TC может не показать ошибку листинга корня — гарантируем видимый итог. */
             {
                 WCHAR msg[1024];
-                swprintf(msg, 1024, L"Подключение OneDrive не настроено.\n\n"
-                         L"Чтобы войти в OneDrive, зарегистрируйте приложение Microsoft "
-                         L"(один раз, ~5 минут) и укажите его ClientId в мастере либо в файле:\n%ls",
+                swprintf(msg, 1024, L"OneDrive is not set up.\n\n"
+                         L"To sign in, register a Microsoft application "
+                         L"(one time, about 5 minutes) and enter its Client ID in the wizard or in this file:\n%ls",
                          g_cfg.ini_path);
-                MessageBoxW(NULL, msg, L"Total Commander — OneDrive",
+                MessageBoxW(NULL, msg, L"Total Commander - OneDrive",
                             MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
             }
-            od_set_error(L"Подключение OneDrive не настроено (мастер отменён: %ls). "
-                         L"ClientId задаётся в %ls", reason, g_cfg.ini_path);
+            od_set_error(L"OneDrive is not set up (wizard cancelled: %ls). "
+                         L"Client ID is set in %ls", reason, g_cfg.ini_path);
             SetLastError(ERROR_ACCESS_DENIED);
             return INVALID_HANDLE_VALUE;
         }
