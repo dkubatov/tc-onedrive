@@ -1182,6 +1182,17 @@ static BOOL od_acl_is_current_user_only(const WCHAR* path, PSID sid)
                 od_log(OD_LOG_ERROR, L"od_restrict_acl: GetAce(%lu) failed", (unsigned long)i);
                 goto done;
             }
+            /* Границы: SID должен целиком лежать внутри ACE, иначе любой доступ к
+             * нему (EqualSid/ConvertSidToStringSid) — чтение мусора и краш процесса. */
+            if (a->Header.AceSize < sizeof(ACE_HEADER) + sizeof(DWORD) + 2 ||
+                (BYTE*)a + a->Header.AceSize > (BYTE*)dacl + dacl->AclSize ||
+                !IsValidSid((PSID)&a->SidStart) ||
+                (BYTE*)&a->SidStart + GetLengthSid((PSID)&a->SidStart) >
+                    (BYTE*)a + a->Header.AceSize) {
+                od_log(OD_LOG_ERROR, L"od_restrict_acl: ACE[%lu] has malformed/out-of-range SID",
+                       (unsigned long)i);
+                goto done;
+            }
             ConvertSidToStringSidW((PSID)&a->SidStart, &sidstr);
             if (a->Header.AceType == ACCESS_ALLOWED_ACE_TYPE) {
                 if (EqualSid((PSID)&a->SidStart, sid)) {

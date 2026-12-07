@@ -186,6 +186,8 @@ int __stdcall FsInit(int PluginNr, tProgressProc pProgressProc,
 
     od_globals_ensure();
     g_plugin_nr  = PluginNr;
+    od_config_load();
+    od_log(OD_LOG_INFO, L"FsInit: start " OD_VERSION);
     g_progress_a = pProgressProc;
     g_log_a      = pLogProc;
     g_request_a  = pRequestProc;
@@ -208,6 +210,8 @@ int __stdcall FsInitW(int PluginNr, tProgressProcW pProgressProcW,
 
     od_globals_ensure();
     g_plugin_nr  = PluginNr;
+    od_config_load();                       /* лог доступен с первой строки */
+    od_log(OD_LOG_INFO, L"FsInitW: start " OD_VERSION);
     g_progress_w = pProgressProcW;
     g_log_w      = pLogProcW;
     g_request_w  = pRequestProcW;
@@ -290,6 +294,7 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
         }
     }
 
+    od_log(OD_LOG_INFO, L"FindFirst: '%ls' -> graph '%ls'", Path, gpath);
     list = od_graph_list(gpath);
     if (list == NULL) {
         const WCHAR* err = od_get_error();
