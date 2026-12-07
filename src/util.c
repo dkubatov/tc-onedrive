@@ -1128,119 +1128,127 @@ int od_http_stream(const OD_HTTP_REQUEST* req, OD_HTTP_RESPONSE* resp,
 /* ------------------------------------------------------------------ */
 static BOOL od_acl_is_current_user_only(const WCHAR* path, PSID sid)
 {
+    /* Проверка через SDDL-текст: ConvertSecurityDescriptorToStringSecurityDescriptorW
+     * отдаёт DACL как строку "D:P(A;;FA;;;S-1-5-21-...)(A;...ID;;;SY)". Разбор текста
+     * безопасен: никакой арифметики указателей по ACE (ручной разбор ACE ронял
+     * Total Commander на некоторых NTFS-DACL). */
     BOOL ok = FALSE;
-    BOOL dacl_present = FALSE;
-    BOOL dacl_defaulted = FALSE;
-    DWORD attrs;
-    DWORD revision;
-    DWORD rc;
-    ACL_SIZE_INFORMATION info;
-    ACCESS_ALLOWED_ACE* ace = NULL;
-    PACL dacl = NULL;
     PSECURITY_DESCRIPTOR psd = NULL;
-    SECURITY_DESCRIPTOR_CONTROL control;
+    LPWSTR sddl = NULL;
+    LPWSTR user_sid = NULL;
+    WCHAR user_ace[128];
+    DWORD rc;
+    const WCHAR* dacl;
+    const WCHAR* p;
 
     rc = GetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
                                DACL_SECURITY_INFORMATION, NULL, NULL,
-                               &dacl, NULL, &psd);
+                               NULL, NULL, &psd);
     if (rc != ERROR_SUCCESS) {
         od_log(OD_LOG_ERROR, L"od_restrict_acl: ACL verification read failed: %lu",
                (unsigned long)rc);
         goto done;
     }
-    if (!GetSecurityDescriptorControl(psd, &control, &revision) ||
-        !(control & SE_DACL_PROTECTED)) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is not protected");
+    if (!ConvertSidToStringSidW(sid, &user_sid)) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: ConvertSidToStringSid(user) failed: %lu",
+               (unsigned long)GetLastError());
         goto done;
     }
-    if (!GetSecurityDescriptorDacl(psd, &dacl_present, &dacl, &dacl_defaulted) ||
-        !dacl_present || dacl == NULL) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is missing");
+    if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            psd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl, NULL) || !sddl) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: SDDL convert failed: %lu",
+               (unsigned long)GetLastError());
         goto done;
     }
-    ZeroMemory(&info, sizeof(info));
-    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation) ||
-        info.AceCount == 0) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is empty/unreadable");
+    od_log(OD_LOG_DEBUG, L"od_restrict_acl: SDDL=%ls user=%ls", sddl, user_sid);
+
+    /* Защита от наследования: "D:P" */
+    if (sddl[0] != L'D' || sddl[1] != L':' || sddl[2] != L'P') {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL is not protected (SDDL %.40ls)", sddl);
         goto done;
     }
-    /* Windows может добавить в защищённый DACL служебные записи (SYSTEM,
-     * Administrators, CREATOR OWNER). Допустимо: наш Full Control + любые ACE,
-     * не дающие прав другим принципалам (SYSTEM/S-1-5-18 и Administrators/
-     * S-1-5-32-544 могут читать файл и так — они администрируют машину). */
+    dacl = sddl + 3;
+
+    /* ACE текущего пользователя с полным доступом: "...;FA;;;<sid>" или "...;0x1f01ff;;;<sid>".
+     * Ищем сегмент, оканчивающийся на ";;;<sid>)". */
     {
-        /* SID в двоичном виде: S-1-5-18 (SYSTEM) и S-1-5-32-544 (Administrators) */
-        static const BYTE sid_system_authority[] = { 0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x05, 0x12,0x00,0x00,0x00 };
-        static const BYTE sid_admins[]           = { 0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x05, 0x20,0x00,0x00,0x00, 0x20,0x02,0x00,0x00 };
-        DWORD i;
-        BOOL user_full = FALSE;
-        for (i = 0; i < info.AceCount; i++) {
-            ACCESS_ALLOWED_ACE* a = NULL;
-            LPWSTR sidstr = NULL;
-            BOOL allowed_other = FALSE;
-            if (!GetAce(dacl, i, (LPVOID*)&a) || a == NULL) {
-                od_log(OD_LOG_ERROR, L"od_restrict_acl: GetAce(%lu) failed", (unsigned long)i);
-                goto done;
-            }
-            /* Границы: SID должен целиком лежать внутри ACE, иначе любой доступ к
-             * нему (EqualSid/ConvertSidToStringSid) — чтение мусора и краш процесса. */
-            if (a->Header.AceSize < sizeof(ACE_HEADER) + sizeof(DWORD) + 2 ||
-                (BYTE*)a + a->Header.AceSize > (BYTE*)dacl + dacl->AclSize ||
-                !IsValidSid((PSID)&a->SidStart) ||
-                (BYTE*)&a->SidStart + GetLengthSid((PSID)&a->SidStart) >
-                    (BYTE*)a + a->Header.AceSize) {
-                od_log(OD_LOG_ERROR, L"od_restrict_acl: ACE[%lu] has malformed/out-of-range SID",
-                       (unsigned long)i);
-                goto done;
-            }
-            ConvertSidToStringSidW((PSID)&a->SidStart, &sidstr);
-            if (a->Header.AceType == ACCESS_ALLOWED_ACE_TYPE) {
-                if (EqualSid((PSID)&a->SidStart, sid)) {
-                    if (((a->Mask & GENERIC_ALL) != 0) ||
-                        ((a->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS))
-                        user_full = TRUE;
-                } else if (EqualSid((PSID)&a->SidStart, (PSID)sid_system_authority) ||
-                           EqualSid((PSID)&a->SidStart, (PSID)sid_admins)) {
-                    /* привилегированные принципы ОС — не widening */
-                } else {
-                    allowed_other = TRUE;
+        WCHAR sid_tail[128];
+        WCHAR* q;
+        lstrcpynW(sid_tail, user_sid, 120);
+        /* обходим все "(...)"-сегменты */
+        p = dacl;
+        while ((p = wcschr(p, L'(')) != NULL) {
+            const WCHAR* e = wcschr(p, L')');
+            WCHAR seg[512]; size_t n;
+            if (!e) break;
+            n = (size_t)(e - p - 1);
+            if (n >= 512) n = 511;
+            memcpy(seg, p + 1, n * sizeof(WCHAR)); seg[n] = 0;
+            p = e + 1;
+            /* тип ACE: первый символ до ';' */
+            if (seg[0] == L'A') {
+                /*ace;flags;rights;object;inherit;sid  (6 полей, разделённых ';') */
+                int fields = 0, fi; const WCHAR* f[8] = {0}; WCHAR tmp[512];
+                memcpy(tmp, seg, (n + 1) * sizeof(WCHAR));
+                /* свой разбор по ';' (wcstok в mingw-w64 — 2-аргументный C99) */
+                for (fi = 0; fi < 8; f[fi++] = NULL) {}
+                { WCHAR* start = tmp; WCHAR* c;
+                  for (c = tmp; ; c++) {
+                    if (*c == L';' || *c == 0) {
+                        WCHAR save = *c; *c = 0;
+                        if (fields < 8) f[fields++] = start;   /* указывает в tmp */
+                        *c = save;
+                        if (!save) break;
+                        start = c + 1;
+                    }
+                  }
                 }
-            } else if (a->Header.AceType == ACCESS_ALLOWED_COMPOUND_ACE_TYPE ||
-                       a->Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
-                allowed_other = TRUE;
-            }
-            od_log(OD_LOG_DEBUG, L"od_restrict_acl: ACE[%lu] type=%u flags=0x%x mask=0x%lx sid=%ls%ls",
-                   (unsigned long)i, (unsigned)a->Header.AceType, (unsigned)a->Header.AceFlags,
-                   (unsigned long)a->Mask, sidstr ? sidstr : L"?",
-                   allowed_other ? L" (WIDENING)" : L"");
-            if (sidstr) LocalFree(sidstr);
-            if (allowed_other) {
-                od_log(OD_LOG_ERROR, L"od_restrict_acl: DACL grants access to another principal (ACE %lu)",
-                       (unsigned long)i);
+                if (fields >= 6) {
+                    const WCHAR* rights = f[2]; const WCHAR* ace_sid = f[5];
+                    BOOL is_user = (wcscmp(ace_sid, user_sid) == 0);
+                    BOOL full = (wcsstr(rights, L"FA") != NULL) || (wcsstr(rights, L"GA") != NULL) || (wcscmp(rights, L"0x1f01ff") == 0) ||
+                                (wcscmp(rights, L"0x10000000") == 0) || (wcscmp(rights, L"0x1f01ff") == 0);
+                    if (is_user) {
+                        if (!full) {
+                            od_log(OD_LOG_ERROR, L"od_restrict_acl: user ACE without Full Control (rights %ls)", rights);
+                            goto done;
+                        }
+                        lstrcpynW(user_ace, seg, 128);
+                    } else if (wcscmp(ace_sid, L"S-1-5-18") != 0 && wcscmp(ace_sid, L"S-1-5-32-544") != 0 &&
+                               wcscmp(ace_sid, L"SY") != 0 && wcscmp(ace_sid, L"BA") != 0 && wcscmp(ace_sid, L"CO") != 0 && wcscmp(ace_sid, L"S-1-3-0") != 0) {
+                        od_log(OD_LOG_ERROR, L"od_restrict_acl: ACE grants access to another principal: %.120ls", seg);
+                        goto done;
+                    }
+                }
+            } else if ((seg[0] == L'O' && seg[1] == L'A') || (seg[0] == L'X') ||
+                       (seg[0] == L'Z') || (seg[0] == L'D') || (seg[0] == L'R') || (seg[0] == L'S') || (seg[0] == L'U')) {
+                /* object/callback ACE — не допускаем: непрозрачно */
+                od_log(OD_LOG_ERROR, L"od_restrict_acl: unexpected ACE type in %.120ls", seg);
                 goto done;
             }
         }
-        if (!user_full) {
-            od_log(OD_LOG_ERROR, L"od_restrict_acl: no Full Control ACE for current user");
-            goto done;
+        (void)q; (void)sid_tail;
+    }
+    if (!user_ace[0]) {
+        od_log(OD_LOG_ERROR, L"od_restrict_acl: no Full Control ACE for current user");
+        goto done;
+    }
+    /* каталог: ACE должен наследоваться (flags содержат OI и CI, т.е. "CIIO" / "OICI") */
+    {
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!wcsstr(user_ace, L"CI") || !wcsstr(user_ace, L"OI")) {
+                od_log(OD_LOG_ERROR, L"od_restrict_acl: directory ACE is not inheritable: %.80ls", user_ace);
+                goto done;
+            }
         }
-    }
-    attrs = GetFileAttributesW(path);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: object disappeared during verification");
-        goto done;
-    }
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-        ((ace->Header.AceFlags & (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE)) !=
-         (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE))) {
-        od_log(OD_LOG_ERROR, L"od_restrict_acl: directory DACL is not inheritable");
-        goto done;
     }
     ok = TRUE;
 
 done:
-    if (psd)
-        LocalFree(psd);          /* dacl points inside psd */
+    if (sddl) LocalFree(sddl);
+    if (user_sid) LocalFree(user_sid);
+    if (psd) LocalFree(psd);
     return ok;
 }
 
