@@ -264,7 +264,10 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
     if (gpath[0] == 0 && g_cfg.client_id[0] == 0) {
         od_log(OD_LOG_INFO, L"ClientId не задан — запуск мастера подключения");
         if (!od_setup_run(NULL)) {
-            const WCHAR* reason = od_get_error();
+            /* od_get_error() указывает на TLS-буфер, в который пишет od_set_error:
+             * копируем, иначе форматирование поверх аргумента даёт мусор. */
+            WCHAR reason[512];
+            lstrcpynW(reason, od_get_error(), 512);
             od_log(OD_LOG_ERROR, L"Мастер подключения не завершился: %ls", reason);
             /* TC может не показать ошибку листинга корня — гарантируем видимый итог. */
             {

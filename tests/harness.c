@@ -62,7 +62,7 @@ static BOOL CALLBACK ui_enum_child(HWND h, LPARAM l)
     return TRUE;
 }
 static void uilog(const WCHAR* m) { HANDLE h = CreateFileW(L"ui_test.log", FILE_APPEND_DATA, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL); if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, m, (DWORD)(wcslen(m)*2), &w, NULL); WriteFile(h, L"\n", 2, &w, NULL); CloseHandle(h); } wcscat(g_ui_log, m); wcscat(g_ui_log, L"\n"); }
-#define UICHECK(c, m) do { if (c) g_ui_pass++; else { g_ui_fail++; wcscat(g_ui_log, L"FAIL "); uilog(L"FAIL " m); } else uilog(m); } while (0)
+#define UICHECK(c, m) do { if (c) { g_ui_pass++; uilog(m); } else { g_ui_fail++; wcscat(g_ui_log, L"FAIL "); uilog(L"FAIL " m); } } while (0)
 static DWORD WINAPI ui_thread(LPVOID p)
 {
     HWND w; int i; DWORD t0 = GetTickCount(); (void)p;
