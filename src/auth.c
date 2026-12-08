@@ -305,20 +305,60 @@ static char* form_body(const FORM* f)
 
 /* od_set_error из {"error": "...", "error_description": "..."}.
  * Токенов в сообщении не бывает — только код/описание ошибки. */
+/* Человеческая подсказка по известным кодам AADSTS (ищем код в описании). */
+static const WCHAR* aadsts_hint(const char* desc)
+{
+    char text[2048];
+    if (desc == NULL)
+        return NULL;
+    lstrcpynA(text, desc, (int)sizeof(text) - 1);
+    CharLowerBuffA(text, (DWORD)strlen(text));
+    if (strstr(text, "aadsts70002") || strstr(text, "aadsts7000218") ||
+        strstr(text, "must be marked as 'mobile'"))
+        return L"\n\nFix: Azure portal > App registrations > your app > Authentication > "
+               L"Advanced settings > 'Allow public client flows' = Yes > Save. "
+               L"Also add the platform 'Mobile and desktop applications'.";
+    if (strstr(text, "aadsts700016") || strstr(text, "aadsts7000222"))
+        return L"\n\nFix: the Client ID was not found. Copy 'Application (client) ID' "
+               L"from the app's Overview page (a GUID).";
+    if (strstr(text, "aadsts65001") || strstr(text, "consent"))
+        return L"\n\nFix: consent is missing. On a work/school tenant an administrator must "
+               L"click 'Grant admin consent' in API permissions; for personal accounts "
+               L"add Files.ReadWrite.All and User.Read as Delegated permissions.";
+    if (strstr(text, "aadsts700003") || strstr(text, "aadsts50076") || strstr(text, "mfa"))
+        return L"\n\nFix: your tenant requires multi-factor authentication or conditional "
+               L"access; complete MFA in the browser during sign-in.";
+    if (strstr(text, "aadsts9002346") ||
+        strstr(text, "aadsts900233"))
+        return L"\n\nFix: check the app's 'Supported account types' (Authentication / "
+               L"Manifest signInAudience). 'AzureADandPersonalMicrosoftAccount' is recommended.";
+    return NULL;
+}
+
 static void set_token_error(int status, const cJSON* root)
 {
     const cJSON* je = (root != NULL) ? cJSON_GetObjectItem(root, "error") : NULL;
     const cJSON* jd = (root != NULL) ? cJSON_GetObjectItem(root, "error_description") : NULL;
     WCHAR* wcode = ((je != NULL) && cJSON_IsString(je)) ? od_utf8_to_wide_alloc(je->valuestring) : NULL;
     WCHAR* wdesc = ((jd != NULL) && cJSON_IsString(jd)) ? od_utf8_to_wide_alloc(jd->valuestring) : NULL;
-    if ((wcode != NULL) && (wdesc != NULL))
-        od_set_error(L"Authorization error (HTTP %d, %ls): %ls", status, wcode, wdesc);
-    else if (wdesc != NULL)
-        od_set_error(L"Authorization error (HTTP %d): %ls", status, wdesc);
-    else if (wcode != NULL)
-        od_set_error(L"Authorization error (HTTP %d, %ls)", status, wcode);
-    else
-        od_set_error(L"Authorization error (HTTP %d)", status);
+    {
+        const char* desc = ((jd != NULL) && cJSON_IsString(jd)) ? jd->valuestring : NULL;
+        const WCHAR* hint = aadsts_hint(desc);
+        if (hint != NULL) {
+            if (wdesc != NULL)
+                od_set_error(L"Authorization error (HTTP %d): %ls%ls", status, wdesc, hint);
+            else
+                od_set_error(L"Authorization error (HTTP %d)%ls", status, hint);
+        }
+        else if ((wcode != NULL) && (wdesc != NULL))
+            od_set_error(L"Authorization error (HTTP %d, %ls): %ls", status, wcode, wdesc);
+        else if (wdesc != NULL)
+            od_set_error(L"Authorization error (HTTP %d): %ls", status, wdesc);
+        else if (wcode != NULL)
+            od_set_error(L"Authorization error (HTTP %d, %ls)", status, wcode);
+        else
+            od_set_error(L"Authorization error (HTTP %d)", status);
+    }
     free(wcode);
     free(wdesc);
 }

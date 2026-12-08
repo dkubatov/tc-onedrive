@@ -145,8 +145,9 @@ static const WCHAR* const g_instr[5] = {
       L"Redirect URI: leave empty. Click Register.",
     L"3. Copy the \"Application (client) ID\" - this is your Client ID; paste it into the field below.",
     L"4. Authentication > Add a platform > Mobile and desktop applications > tick "
-      L"https://login.microsoftonline.com/common/oauth2/nativeclient; enable "
-      L"\"Allow public client flows: Yes\".",
+      L"https://login.microsoftonline.com/common/oauth2/nativeclient > Add. Then on the "
+      L"same page scroll down: 'Allow public client flows' = Yes > Save. REQUIRED: "
+      L"without it sign-in fails with AADSTS70002.",
     L"5. API permissions → Add a permission → Microsoft Graph → Delegated → "
       L"Files.ReadWrite.All and User.Read > Add a permission.",
 };

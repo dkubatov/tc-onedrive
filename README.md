@@ -75,8 +75,10 @@ WFX-плагин, который показывает ваш OneDrive (личн�
    Redirect URI: оставьте пустым → **Register**.
 3. Скопируйте **Application (client) ID** → это `ClientId`.
 4. **Authentication** → **Add a platform** → *Mobile and desktop applications* →
-   отметьте `https://login.microsoftonline.com/common/oauth2/nativeclient` → **Add**;
-   внизу включите **Allow public client flows: Yes** → **Save**.
+   отметьте `https://login.microsoftonline.com/common/oauth2/nativeclient` → **Add**.
+   Затем **обязательно** на той же странице внизу: **Allow public client flows → Yes** →
+   **Save**. Без этого вход невозможен (`AADSTS70002: must be marked as 'mobile'`) —
+   самая частая ошибка, переключатель легко пропустить.
 5. **API permissions** → **Add a permission** → Microsoft Graph → *Delegated* →
    добавьте `Files.ReadWrite.All`, `User.Read` (`offline_access` уже есть) → **Add**.
    Для рабочего тенанта без пользовательского согласия администратор нажимает
