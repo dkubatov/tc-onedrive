@@ -58,6 +58,7 @@ typedef struct {
     DWORD  chunk_size;         /* размер чанка upload-сессии              */
     DWORD  log_level;          /* 0 off, 1 errors, 2 info, 3 debug         */
     BOOL   no_msgbox;         /* NoMessageBox=1: device-code без окна (headless) */
+    WCHAR  mirror_dir[MAX_PATH]; /* MirrorDir: локальное зеркало скачанных файлов (пусто = выкл) */
     WCHAR  dir[MAX_PATH];      /* %APPDATA%\TCOneDrive                     */
     WCHAR  ini_path[MAX_PATH]; /* dir\config.ini                           */
     WCHAR  log_path[MAX_PATH]; /* dir\plugin.log                           */
@@ -209,6 +210,9 @@ void od_auth_set_ui(const OD_AUTH_UI* ui);
  * 1 = токен получен и сохранён (если хранилище доступно), 0 = ошибка/отмена
  * (od_set_error заполнена). Потокобезопасно (внутри — g_auth_cs). */
 int  od_auth_login(void);
+
+/* Записать строковое значение в [onedrive] config.ini. 1 = ok. */
+int od_config_save_value(const WCHAR* key, const WCHAR* value);
 
 /* Сохранить ClientId/Tenant в config.ini и обновить g_cfg. Пустой client_id
  * допустим (сброс). 1 = ok. */

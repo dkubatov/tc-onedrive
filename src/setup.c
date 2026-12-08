@@ -49,7 +49,8 @@
 #define IDC_DONE      1008   /* «Готово»                                 */
 #define IDC_CANCEL    1009   /* «Отмена»                                 */
 #define IDC_URILINK   1010   /* static с URI (STN_CLICKED -> открыть)    */
-#define IDC_PORTAL_ALT 1011  /* запасной портал (entra.microsoft.com)    */
+#define IDC_PORTAL_ALT 1011
+#define IDC_MIRROR    1012   /* MirrorDir (optional)                      */  /* запасной портал (entra.microsoft.com)    */
 
 /* Сообщения между потоками (спецификация мастера):
  *  WM_OD_RESULT: wparam = 1 успех / 0 ошибка-отмена  (worker -> окно)
@@ -69,6 +70,32 @@
  * бывают недоступны, и браузер уходит в поиск). */
 #define OD_PORTAL_URL L"https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
 #define OD_PORTAL_ALT L"https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
+
+/* Копирует текст в буфер обмена (CF_UNICODETEXT). Неудача не критична. */
+static void od_copy_to_clipboard(HWND hwnd, const WCHAR* text)
+{
+    size_t bytes;
+    HGLOBAL h;
+    WCHAR* p;
+    if (text == NULL || text[0] == 0)
+        return;
+    bytes = (wcslen(text) + 1) * sizeof(WCHAR);
+    h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (h == NULL)
+        return;
+    p = (WCHAR*)GlobalLock(h);
+    if (p == NULL) { GlobalFree(h); return; }
+    memcpy(p, text, bytes);
+    GlobalUnlock(h);
+    if (OpenClipboard(hwnd)) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, h) == NULL)
+            GlobalFree(h);
+        CloseClipboard();
+    } else {
+        GlobalFree(h);
+    }
+}
 
 /* Открывает URL; при отказе (нет ассоциации/ошибка) показывает ссылку для копирования. */
 static void od_open_url(HWND hwnd, const WCHAR* uri)
@@ -117,6 +144,7 @@ typedef struct {
     HWND h_step1, h_portal, h_portal_alt, h_instr[1];
     HWND h_step2, h_client, h_tenant, h_connect;
     HWND h_step3, h_uri, h_openlogin, h_codelabel, h_code;
+    HWND h_mirror_label, h_mirror;
     HWND h_status, h_cfg, h_retry, h_done, h_cancel;
 } OD_SETUP_STATE;
 
@@ -366,8 +394,13 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     SendMessageW(st->h_tenant, CB_SETCURSEL,
                  (wcscmp(g_cfg.tenant, L"consumers") == 0) ? 1 :
                  (wcscmp(g_cfg.tenant, L"organizations") == 0) ? 2 : 0, 0);
+    st->h_mirror_label = od_mk(hwnd, L"STATIC",
+        L"Local mirror folder (optional): every downloaded file is also copied here, keeping the cloud folder structure",
+        WS_CHILD | WS_VISIBLE, 12, 374, 536, 20, 0);
+    st->h_mirror = od_mk(hwnd, L"EDIT", g_cfg.mirror_dir,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 12, 396, 498, 24, IDC_MIRROR);
     st->h_connect = od_mk(hwnd, L"BUTTON", L"Connect",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 374, 130, 28, IDC_CONNECT);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 428, 130, 28, IDC_CONNECT);
 
     /* --- Шаг 3: код устройства, URI входа, статус (скрыт до входа) --- */
     st->h_step3 = od_mk(hwnd, L"STATIC", L"3. Sign in to your Microsoft account",
@@ -376,10 +409,12 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
         WS_CHILD | SS_NOTIFY, 12, 344, 536, 20, IDC_URILINK);
     st->h_openlogin = od_mk(hwnd, L"BUTTON", L"Open sign-in page",
         WS_CHILD | WS_TABSTOP, 12, 368, 220, 26, IDC_OPENLOGIN);
-    st->h_codelabel = od_mk(hwnd, L"STATIC", L"Device code:",
+    st->h_codelabel = od_mk(hwnd, L"STATIC", L"Device code (copied to clipboard, select to copy again):",
         WS_CHILD, 12, 404, 536, 20, 0);
-    st->h_code = od_mk(hwnd, L"STATIC", L"",
-        WS_CHILD | SS_CENTER, 12, 424, 536, 44, 0);
+    /* Код устройства — поле «только чтение»: можно выделить и скопировать (Ctrl+C). */
+    st->h_code = od_mk(hwnd, L"EDIT", L"",
+        WS_CHILD | WS_TABSTOP | WS_BORDER | ES_READONLY | ES_CENTER | ES_AUTOHSCROLL,
+        12, 424, 536, 36, 0);
     st->h_status = od_mk(hwnd, L"STATIC", L"",
         WS_CHILD | SS_EDITCONTROL, 12, 474, 536, 44, 0);
     st->h_cfg = od_mk(hwnd, L"STATIC", L"",
@@ -399,6 +434,8 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     od_set_ctrl_font(hwnd, st->h_instr[0], 0);
     od_set_ctrl_font(hwnd, st->h_step2, 0);
     od_set_ctrl_font(hwnd, st->h_client, 0);
+    od_set_ctrl_font(hwnd, st->h_mirror_label, 0);
+    od_set_ctrl_font(hwnd, st->h_mirror, 0);
     od_set_ctrl_font(hwnd, st->h_tenant, 0);
     od_set_ctrl_font(hwnd, st->h_connect, 0);
     od_set_ctrl_font(hwnd, st->h_step3, 0);
@@ -431,6 +468,8 @@ static void od_enter_step3(HWND hwnd, OD_SETUP_STATE* st)
     ShowWindow(st->h_client, SW_HIDE);
     ShowWindow(st->h_tenant, SW_HIDE);
     ShowWindow(st->h_connect, SW_HIDE);
+    ShowWindow(st->h_mirror_label, SW_HIDE);
+    ShowWindow(st->h_mirror, SW_HIDE);
 
     ShowWindow(st->h_step3, SW_SHOWNORMAL);
     ShowWindow(st->h_uri, SW_SHOWNORMAL);
@@ -461,6 +500,7 @@ static void od_apply_code(HWND hwnd, OD_SETUP_STATE* st,
                   (int)(sizeof(g_st.cur_uri) / sizeof(WCHAR)));
     SetWindowTextW(st->h_code, (code != NULL) ? code : L"");
     SetWindowTextW(st->h_uri, st->cur_uri);
+    od_copy_to_clipboard(hwnd, code);   /* код уже в буфере — осталось вставить */
 
     KillTimer(hwnd, OD_TIMER_ID);
     st->secs_left = mins * 60;
@@ -561,6 +601,13 @@ static void od_on_connect(HWND hwnd, OD_SETUP_STATE* st)
         st->status_error = 1;
         SetWindowTextW(st->h_status, od_get_error());
         return;
+    }
+    {
+        WCHAR mirror[MAX_PATH];
+        GetWindowTextW(st->h_mirror, mirror, MAX_PATH);
+        od_trim_w(mirror);
+        if (!od_config_save_value(L"MirrorDir", mirror))
+            od_log(OD_LOG_ERROR, L"setup: MirrorDir not saved");
     }
     od_log(OD_LOG_INFO, L"setup: Client ID saved, starting sign-in");
 

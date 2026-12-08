@@ -150,6 +150,33 @@ static void od_show_error_box(const WCHAR* fmt, ...)
                 MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
 }
 
+/* Зеркало: копировать скачанный файл в MirrorDir с относительным путём gpath
+ * (создавая подкаталоги). Ошибки только в лог — операция скачивания уже удалась. */
+static void od_mirror_copy(const WCHAR* gpath, const WCHAR* local_path)
+{
+    WCHAR dst[MAX_PATH + 512];
+    WCHAR* p;
+    if (g_cfg.mirror_dir[0] == 0 || gpath[0] == 0)
+        return;
+    swprintf(dst, (int)(sizeof(dst) / sizeof(dst[0])), L"%ls\\%ls", g_cfg.mirror_dir, gpath);
+    for (p = dst; *p; p++)
+        if (*p == L'/')
+            *p = L'\\';
+    if (wcslen(dst) >= (sizeof(dst) / sizeof(dst[0])) - 1)
+        return;
+    for (p = dst + wcslen(g_cfg.mirror_dir) + 1; *p; p++) {
+        if (*p == L'\\') {
+            *p = 0;
+            CreateDirectoryW(dst, NULL);      /* уже существует — не ошибка */
+            *p = L'\\';
+        }
+    }
+    if (CopyFileW(local_path, dst, FALSE))
+        od_log(OD_LOG_DEBUG, L"mirror: %ls -> %ls", local_path, dst);
+    else
+        od_log(OD_LOG_ERROR, L"mirror: CopyFileW failed %lu: %ls", (unsigned long)GetLastError(), dst);
+}
+
 /* OD_ITEM -> WIN32_FIND_DATAW */
 static void fill_find_data_w(const OD_ITEM* item, WIN32_FIND_DATAW* fd)
 {
@@ -438,6 +465,7 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags,
                          RemoteInfoStruct* ri)
 {
     WCHAR gpath[OD_PATHBUF];
+    int rc;
 
     (void)ri;   /* не используется, NULL-safe */
 
@@ -447,8 +475,10 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags,
         od_set_error(L"Invalid remote path: %ls", RemoteName);
         return FS_FILE_READERROR;
     }
-    return od_graph_get_file(gpath, LocalName, CopyFlags,
-                             g_progress_w, g_plugin_nr);
+    rc = od_graph_get_file(gpath, LocalName, CopyFlags, g_progress_w, g_plugin_nr);
+    if (rc == FS_FILE_OK && (CopyFlags & FS_COPYFLAGS_MOVE) == 0)
+        od_mirror_copy(gpath, LocalName);
+    return rc;
 }
 
 int __stdcall FsGetFile(char* RemoteName, char* LocalName, int CopyFlags,

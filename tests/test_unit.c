@@ -624,8 +624,19 @@ static void test_known_bugs(void)
 
 /* ------------------------------------------------------------------ */
 static void test_wizard_instruction_text(void);
+static void test_config_save_value(void)
+{
+    WCHAR buf[MAX_PATH];
+    TEST("od_config_save_value NULL key -> 0", od_config_save_value(NULL, L"x") == 0);
+    TEST("od_config_save_value MirrorDir ok", od_config_save_value(L"MirrorDir", L"C:\\mirror") == 1);
+    TEST("g_cfg.mirror_dir updated in memory", wcscmp(g_cfg.mirror_dir, L"C:\\mirror") == 0);
+    GetPrivateProfileStringW(L"onedrive", L"MirrorDir", L"", buf, MAX_PATH, g_cfg.ini_path);
+    TEST("MirrorDir persisted to config.ini", wcscmp(buf, L"C:\\mirror") == 0);
+    TEST("od_config_save_value empty clears", od_config_save_value(L"MirrorDir", L"") == 1 && g_cfg.mirror_dir[0] == 0);
+}
 int main(void)
 {
+    test_config_save_value();
     test_wizard_instruction_text();
     printf("== tc-onedrive unit tests (pure logic) ==\n");
 

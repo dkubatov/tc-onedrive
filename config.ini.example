@@ -1,7 +1,9 @@
-; Пример config.ini — скопировать в %APPDATA%\TCOneDrive\config.ini
-; Обычно всё настраивает мастер подключения; файл нужен только для ручной настройки.
+; Sample config.ini -- copy to %APPDATA%\TCOneDrive\config.ini
+; Normally the connection wizard configures everything; this file is only
+; needed for manual setup.
 [onedrive]
 ; ClientId=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 Tenant=common
 ; LogLevel=1
 ; NoMessageBox=0
+; MirrorDir=C:\Users\me\OneDriveMirror

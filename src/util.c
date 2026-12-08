@@ -106,6 +106,9 @@ static void od_cfg_init_impl(void)
                     L"LogLevel", OD_LOG_INFO, g_cfg.ini_path);
                 g_cfg.no_msgbox  = GetPrivateProfileIntW(L"onedrive",
                     L"NoMessageBox", 0, g_cfg.ini_path) != 0;
+                g_cfg.mirror_dir[0] = 0;
+                GetPrivateProfileStringW(L"onedrive", L"MirrorDir", L"",
+                    g_cfg.mirror_dir, MAX_PATH, g_cfg.ini_path);
             }
         }
     }
@@ -130,6 +133,21 @@ void od_config_load(void)
 /* Сохранить ClientId/Tenant в config.ini и обновить g_cfg (контракт od.h).
  * Пустой client_id допустим (сброс); NULL трактуется как пусто.
  * tenant == NULL — ключ Tenant не трогаем. 1 = ok, 0 = ошибка записи. */
+int od_config_save_value(const WCHAR* key, const WCHAR* value)
+{
+    od_config_load();
+    if (!g_cfg.ini_path[0] || key == NULL)
+        return 0;
+    if (!WritePrivateProfileStringW(L"onedrive", key, value ? value : L"", g_cfg.ini_path)) {
+        od_log(OD_LOG_ERROR, L"od_config_save_value(%ls): write failed: %lu", key,
+               (unsigned long)GetLastError());
+        return 0;
+    }
+    if (wcscmp(key, L"MirrorDir") == 0)
+        lstrcpynW(g_cfg.mirror_dir, value ? value : L"", MAX_PATH);
+    return 1;
+}
+
 int od_auth_save_client(const WCHAR* client_id, const WCHAR* tenant)
 {
     const WCHAR* cid = client_id ? client_id : L"";
