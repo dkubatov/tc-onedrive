@@ -723,6 +723,8 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
         goto done;
     }
     st = resp.status;
+    od_log(OD_LOG_INFO, L"download: /content status=%d location=%ls", st,
+           resp.location[0] ? L"(present)" : L"(none)");
 
     /* редирект -> pre-auth Location, второй запрос БЕЗ Authorization */
     if (st == 302 || st == 303 || st == 307) {
@@ -750,6 +752,8 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
             goto done;
         }
         st = resp.status;
+        od_log(OD_LOG_INFO, L"download: pre-auth request status=%d written=%I64u", st,
+               (unsigned long long)ctx.written);
     }
 
     if (st >= 400) {

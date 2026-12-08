@@ -509,7 +509,11 @@ int __stdcall FsGetFileW(WCHAR* RemoteName, WCHAR* LocalName, int CopyFlags,
         od_set_error(L"Invalid remote path: %ls", RemoteName);
         return FS_FILE_READERROR;
     }
+    od_log(OD_LOG_INFO, L"GetFile: graph='%ls' local='%ls' flags=0x%x", gpath, LocalName, CopyFlags);
     rc = od_graph_get_file(gpath, LocalName, CopyFlags, g_progress_w, g_plugin_nr);
+    od_log(rc == FS_FILE_OK ? OD_LOG_INFO : OD_LOG_ERROR,
+           L"GetFile: result=%d (%ls)", rc,
+           rc == FS_FILE_OK ? L"ok" : od_get_error());
     if (rc == FS_FILE_OK && (CopyFlags & FS_COPYFLAGS_MOVE) == 0)
         od_mirror_copy(gpath, LocalName);
     return rc;
