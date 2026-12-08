@@ -925,6 +925,28 @@ static int try_refresh_locked(void)
 /* ------------------------------------------------------------------ */
 /* Device code flow (вызывается под g_auth_cs; UI передаётся копией)   */
 /* ------------------------------------------------------------------ */
+/* Microsoft сообщает, что приложение зарегистрировано только для личных или только
+ * для рабочих аккаунтов и требует другой endpoint ("Please use the /consumers
+ * endpoint"). Возвращаем подсказанный tenant или NULL. */
+static const WCHAR* auth_tenant_hint(cJSON* root)
+{
+    const cJSON* je = (root != NULL) ? cJSON_GetObjectItem(root, "error") : NULL;
+    const cJSON* jd = (root != NULL) ? cJSON_GetObjectItem(root, "error_description") : NULL;
+    char text[2048];
+    if (jd == NULL || !cJSON_IsString(jd) || jd->valuestring == NULL)
+        return NULL;
+    (void)je;
+    lstrcpynA(text, jd->valuestring, (int)sizeof(text) - 1);
+    CharLowerBuffA(text, (DWORD)strlen(text));
+    if (strstr(text, "/consumers endpoint") != NULL ||
+        strstr(text, "microsoft account users only") != NULL)
+        return L"consumers";
+    if (strstr(text, "/organizations endpoint") != NULL ||
+        strstr(text, "work or school accounts only") != NULL)
+        return L"organizations";
+    return NULL;
+}
+
 static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
 {
     WCHAR url[192];
@@ -949,50 +971,70 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
         return NULL;
     }
 
-    /* --- 1. POST /devicecode --- */
-    if (!auth_endpoint(url, 192, L"/oauth2/v2.0/devicecode")) {
-        od_set_error(L"Out of memory for URL devicecode endpoint");
-        return NULL;
-    }
-    if (!form_init(&f) ||
-        !form_add(&f, L"client_id", g_cfg.client_id) ||
-        !form_add(&f, L"scope", OD_AUTH_SCOPE)) {
-        form_free(&f);
-        od_set_error(L"Out of memory for device code request");
-        return NULL;
-    }
-    body = form_body(&f);
-    form_free(&f);
-    if (body == NULL) {
-        od_set_error(L"Out of memory for device code request");
-        return NULL;
-    }
+    /* --- 1. POST /devicecode (до 2 попыток: смена tenant по подсказке Microsoft) --- */
+    {
+        int attempt;
+        for (attempt = 0; ; attempt++) {
+            if (!auth_endpoint(url, 192, L"/oauth2/v2.0/devicecode")) {
+                od_set_error(L"Out of memory for URL devicecode endpoint");
+                return NULL;
+            }
+            if (!form_init(&f) ||
+                !form_add(&f, L"client_id", g_cfg.client_id) ||
+                !form_add(&f, L"scope", OD_AUTH_SCOPE)) {
+                form_free(&f);
+                od_set_error(L"Out of memory for device code request");
+                return NULL;
+            }
+            body = form_body(&f);
+            form_free(&f);
+            if (body == NULL) {
+                od_set_error(L"Out of memory for device code request");
+                return NULL;
+            }
 
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.method = L"POST";
-    req.url = url;
-    req.body = body;
-    req.body_len = (DWORD)strlen(body);
-    req.content_type = "application/x-www-form-urlencoded";
-    req.extra_headers = NULL;
-    req.with_auth = FALSE;
-    req.follow_redirects = TRUE;
-    req.timeout_ms = 30000;
+            memset(&req, 0, sizeof(req));
+            memset(&resp, 0, sizeof(resp));
+            req.method = L"POST";
+            req.url = url;
+            req.body = body;
+            req.body_len = (DWORD)strlen(body);
+            req.content_type = "application/x-www-form-urlencoded";
+            req.extra_headers = NULL;
+            req.with_auth = FALSE;
+            req.follow_redirects = TRUE;
+            req.timeout_ms = 30000;
 
-    rc = od_http(&req, &resp);
-    free(body);
-    body = NULL;
-    if (!rc)                       /* od_set_error заполнена util.c */
-        return NULL;
+            rc = od_http(&req, &resp);
+            free(body);
+            body = NULL;
+            if (!rc)                   /* od_set_error заполнена util.c */
+                return NULL;
+            if (resp.status == 200)
+                break;
 
-    if (resp.status != 200) {
-        root = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
-        set_token_error(resp.status, root);
-        if (root != NULL)
-            cJSON_Delete(root);
-        od_http_free(&resp);
-        return NULL;
+            root = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
+            {
+                const WCHAR* hint = auth_tenant_hint(root);
+                if (attempt == 0 && hint != NULL && wcscmp(hint, g_cfg.tenant) != 0) {
+                    WCHAR old[64];
+                    lstrcpynW(old, g_cfg.tenant, 64);
+                    od_auth_save_client(g_cfg.client_id, hint);   /* обновит g_cfg.tenant и config.ini */
+                    od_log(OD_LOG_INFO, L"tenant switched by Microsoft hint: %ls -> %ls", old, g_cfg.tenant);
+                    if (root != NULL) { cJSON_Delete(root); root = NULL; }
+                    od_http_free(&resp);
+                    memset(&resp, 0, sizeof(resp));
+                    continue;
+                }
+            }
+            set_token_error(resp.status, root);
+            if (root != NULL) {
+                cJSON_Delete(root);
+                root = NULL;
+            }
+            od_http_free(&resp);
+            return NULL;
+        }
     }
     root = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
     if (root == NULL) {
