@@ -32,6 +32,11 @@ for t in wfx64 wfx; do
     && echo "onedrive.$t: $n exports OK" || { echo "onedrive.$t: EXPORTS MISMATCH"; fail=$((fail+1)); }
 done
 
+step "lint: no unbounded string concat (lstrcat/wcscat/strcat caused TC crash in rc5-rc10)"
+if grep -nE "\b(lstrcatW|lstrcatA|lstrcat|wcscat|strcat|lstrcpyW|lstrcpyA|wcscpy|strcpy)\(" src/main.c src/setup.c src/graph.c src/auth.c src/util.c | grep -v "^\s*/\*" ; then
+  echo "UNBOUNDED STRING OPS FOUND (use lstrcpynW / _snwprintf with size)"; fail=$((fail+1))
+else echo "ok"; fi
+
 step "unit tests"
 bash tests/build_tests.sh >/dev/null 2>&1 || { echo "unit build failed"; fail=$((fail+1)); }
 run "$PWD/build/test_unit.exe"

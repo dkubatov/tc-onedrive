@@ -623,8 +623,10 @@ static void test_known_bugs(void)
 }
 
 /* ------------------------------------------------------------------ */
+static void test_wizard_instruction_text(void);
 int main(void)
 {
+    test_wizard_instruction_text();
     printf("== tc-onedrive unit tests (pure logic) ==\n");
 
     test_tc_to_graph_path();
@@ -642,4 +644,18 @@ int main(void)
     if (g_known > 0)
         printf("KNOWN BUGS (не считаются провалом): %d\n", g_known);
     return g_fail;
+}
+
+/* Regression (rc5-rc10 TC crash): the wizard instruction text must be a static
+ * literal that comfortably fits any reasonable buffer; no runtime concatenation. */
+static void test_wizard_instruction_text(void)
+{
+    extern const WCHAR* const g_instr_text;   /* from setup.c (included above) */
+    size_t n = wcslen(g_instr_text);
+    TEST("wizard instruction text is non-empty", n > 0);
+    /* Текст статический (не собирается в стековый буфер) — проверяем только разумный
+     * предел для контрола и отсутствие пустых/битых шагов; запрет склейки — в lint run_all.sh. */
+    TEST("wizard instruction text < 4096 WCHAR (static, sanity)", n < 4096);
+    TEST("wizard instruction text fits the 536x240 control budget (< 1400 chars)", n < 1400);
+    TEST("wizard instruction text has 5 numbered steps", wcsstr(g_instr_text, L"1.") && wcsstr(g_instr_text, L"2.") && wcsstr(g_instr_text, L"3.") && wcsstr(g_instr_text, L"4.") && wcsstr(g_instr_text, L"5."));
 }
