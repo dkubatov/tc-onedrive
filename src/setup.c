@@ -138,8 +138,11 @@ static const WCHAR* const g_instr[5] = {
       L"For personal OneDrive the app is still registered in an organization directory "
       L"(create a free one on the portal via \"Create a tenant\"); the account type "
       L"\"Accounts in any directory\" will then also admit personal accounts.",
-    L"2. Name: TC OneDrive. Supported account types: \"Accounts in any organizational "
-      L"directory and personal Microsoft accounts\". Redirect URI: leave empty. Register.",
+    L"2. Name: TC OneDrive. Supported account types (IMPORTANT): \"Accounts in any "
+      L"organizational directory and personal Microsoft accounts\" - works for both "
+      L"work/school and personal OneDrive. \"Personal Microsoft accounts only\" is "
+      L"fine for personal OneDrive; \"My organization only\" for a single work tenant. "
+      L"Redirect URI: leave empty. Click Register.",
     L"3. Copy the \"Application (client) ID\" - this is your Client ID; paste it into the field below.",
     L"4. Authentication > Add a platform > Mobile and desktop applications > tick "
       L"https://login.microsoftonline.com/common/oauth2/nativeclient; enable "

@@ -64,8 +64,15 @@ WFX-плагин, который показывает ваш OneDrive (личн�
 позволяют пользователю дать согласие на такие права. Поэтому нужен свой:
 
 1. Откройте https://aka.ms/msalappregistration → **New registration**.
-2. Name: `TC OneDrive`; **Supported account types**: *Accounts in any
-   organizational directory and personal Microsoft accounts*; Redirect URI: пусто → **Register**.
+2. Name: `TC OneDrive`. **Supported account types** — важный пункт:
+   - *«Accounts in any organizational directory and personal Microsoft accounts»* —
+     **рекомендуется**: одно приложение подходит и для личного OneDrive, и для рабочего;
+   - *«Personal Microsoft accounts only»* — только личный OneDrive (плагин сам
+     переключится на endpoint `consumers`);
+   - *«My organization only»* (Single tenant) — один рабочий тенант (endpoint
+     `organizations`, id тенанта можно вписать в `Tenant`).
+
+   Redirect URI: оставьте пустым → **Register**.
 3. Скопируйте **Application (client) ID** → это `ClientId`.
 4. **Authentication** → **Add a platform** → *Mobile and desktop applications* →
    отметьте `https://login.microsoftonline.com/common/oauth2/nativeclient` → **Add**;
