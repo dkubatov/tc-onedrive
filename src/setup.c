@@ -50,7 +50,8 @@
 #define IDC_CANCEL    1009   /* «Отмена»                                 */
 #define IDC_URILINK   1010   /* static с URI (STN_CLICKED -> открыть)    */
 #define IDC_PORTAL_ALT 1011
-#define IDC_MIRROR    1012   /* MirrorDir (optional)                      */  /* запасной портал (entra.microsoft.com)    */
+#define IDC_MIRROR    1012
+#define IDC_SETTINGS  1013   /* Settings…: показать шаги 1-2 из шага 3        */   /* MirrorDir (optional)                      */  /* запасной портал (entra.microsoft.com)    */
 
 /* Сообщения между потоками (спецификация мастера):
  *  WM_OD_RESULT: wparam = 1 успех / 0 ошибка-отмена  (worker -> окно)
@@ -144,7 +145,7 @@ typedef struct {
     HWND h_step1, h_portal, h_portal_alt, h_instr[1];
     HWND h_step2, h_client, h_tenant, h_connect;
     HWND h_step3, h_uri, h_openlogin, h_codelabel, h_code;
-    HWND h_mirror_label, h_mirror;
+    HWND h_mirror_label, h_mirror, h_settings;
     HWND h_status, h_cfg, h_retry, h_done, h_cancel;
 } OD_SETUP_STATE;
 
@@ -409,6 +410,8 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
         WS_CHILD | SS_NOTIFY, 12, 344, 536, 20, IDC_URILINK);
     st->h_openlogin = od_mk(hwnd, L"BUTTON", L"Open sign-in page",
         WS_CHILD | WS_TABSTOP, 12, 368, 220, 26, IDC_OPENLOGIN);
+    st->h_settings = od_mk(hwnd, L"BUTTON", L"Settings...",
+        WS_CHILD | WS_TABSTOP, 240, 368, 150, 26, IDC_SETTINGS);
     st->h_codelabel = od_mk(hwnd, L"STATIC", L"Device code (copied to clipboard, select to copy again):",
         WS_CHILD, 12, 404, 536, 20, 0);
     /* Код устройства — поле «только чтение»: можно выделить и скопировать (Ctrl+C). */
@@ -441,6 +444,7 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     od_set_ctrl_font(hwnd, st->h_step3, 0);
     od_set_ctrl_font(hwnd, st->h_uri, 0);
     od_set_ctrl_font(hwnd, st->h_openlogin, 0);
+    od_set_ctrl_font(hwnd, st->h_settings, 0);
     od_set_ctrl_font(hwnd, st->h_codelabel, 0);
     od_set_ctrl_font(hwnd, st->h_code, 1);
     od_set_ctrl_font(hwnd, st->h_status, 0);
@@ -455,6 +459,36 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
 /* ------------------------------------------------------------------ */
 
 /* Переключить окно к шагу 3 (скрыть шаги 1-2). Поток окна. */
+/* Из шага 3 обратно к настройкам (свой ClientId / тенант / зеркало). */
+static void od_start_worker(HWND hwnd, OD_SETUP_STATE* st);
+static void od_enter_setup(HWND hwnd, OD_SETUP_STATE* st)
+{
+    int i;
+    ShowWindow(st->h_step3, SW_HIDE);
+    ShowWindow(st->h_uri, SW_HIDE);
+    ShowWindow(st->h_openlogin, SW_HIDE);
+    ShowWindow(st->h_settings, SW_HIDE);
+    ShowWindow(st->h_codelabel, SW_HIDE);
+    ShowWindow(st->h_code, SW_HIDE);
+    ShowWindow(st->h_status, SW_HIDE);
+    ShowWindow(st->h_cfg, SW_HIDE);
+    ShowWindow(st->h_retry, SW_HIDE);
+    ShowWindow(st->h_done, SW_HIDE);
+    ShowWindow(st->h_step1, SW_SHOWNORMAL);
+    ShowWindow(st->h_portal, SW_SHOWNORMAL);
+    ShowWindow(st->h_portal_alt, SW_SHOWNORMAL);
+    for (i = 0; i < 1; i++)
+        ShowWindow(st->h_instr[i], SW_SHOWNORMAL);
+    ShowWindow(st->h_step2, SW_SHOWNORMAL);
+    ShowWindow(st->h_client, SW_SHOWNORMAL);
+    ShowWindow(st->h_tenant, SW_SHOWNORMAL);
+    ShowWindow(st->h_mirror_label, SW_SHOWNORMAL);
+    ShowWindow(st->h_mirror, SW_SHOWNORMAL);
+    ShowWindow(st->h_connect, SW_SHOWNORMAL);
+    st->phase = OD_PHASE_12;
+    (void)hwnd;
+}
+
 static void od_enter_step3(HWND hwnd, OD_SETUP_STATE* st)
 {
     int i;
@@ -477,6 +511,7 @@ static void od_enter_step3(HWND hwnd, OD_SETUP_STATE* st)
     ShowWindow(st->h_codelabel, SW_SHOWNORMAL);
     ShowWindow(st->h_code, SW_SHOWNORMAL);
     ShowWindow(st->h_status, SW_SHOWNORMAL);
+    ShowWindow(st->h_settings, SW_SHOWNORMAL);
 
     st->phase = 1;
     st->status_error = 0;
@@ -735,6 +770,11 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
         switch (id) {
         case IDC_PORTAL:
             od_open_url(hwnd, OD_PORTAL_URL);
+            return 0;
+        case IDC_SETTINGS:
+            /* только когда вход не идёт (иначе отмена — через Cancel/Retry) */
+            if (!st->worker_active)
+                od_enter_setup(hwnd, st);
             return 0;
         case IDC_PORTAL_ALT:
             od_open_url(hwnd, OD_PORTAL_ALT);
@@ -1124,7 +1164,12 @@ int od_setup_run(HWND parent)
 
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
-    SetFocus(st->h_client);
+    /* ClientId уже известен (вшит по умолчанию или сохранён) — сразу к входу. */
+    if (g_cfg.client_id[0] != 0) {
+        od_enter_step3(hwnd, st);
+        od_start_worker(hwnd, st);
+    } else
+        SetFocus(st->h_client);
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

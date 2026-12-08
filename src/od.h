@@ -40,13 +40,12 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 /* Конфигурация (util.c)                                               */
 /* ------------------------------------------------------------------ */
-/* Client_id по умолчанию ПУСТ: публичного client_id, пригодного для стороннего
- * приложения с device code flow и Files.ReadWrite.All, не существует (first-party
- * приложения Microsoft не допускают согласия пользователя на сторонние scope —
- * AADSTS "first party application"). Требуется собственная регистрация приложения
- * в Microsoft Entra (бесплатно, ~5 минут): см. README, раздел «Конфигурация».
- * Плагин без ClientId выдаёт инструкцию вместо попытки входа. */
-#define OD_DEFAULT_CLIENT_ID  L""
+/* Client_id приложения, зарегистрированного владельцем проекта как public client
+ * (Accounts in any directory + personal, device code flow, Files.ReadWrite.All).
+ * Это НЕ секрет: одна регистрация обслуживает всех пользователей, каждый даёт своё
+ * согласие. Пользователь может указать собственный ClientId в config.ini или мастере
+ * (Settings), если его тенант блокирует чужие приложения. */
+#define OD_DEFAULT_CLIENT_ID  L"a4b780fd-2872-46a5-86ce-6a00a13c8264"
 #define OD_DEFAULT_TENANT     L"common"
 #define OD_DEFAULT_CHUNK_SIZE (5u * 1024u * 1024u)       /* 5 MiB                   */
 #define OD_SIMPLE_UPLOAD_MAX  (4u * 1024u * 1024u)       /* PUT /content <= 4 MiB   */

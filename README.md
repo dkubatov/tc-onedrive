@@ -40,53 +40,32 @@ To build from source, see [Build](#build).
 
 ## Connect
 
-The connection wizard (single window, three steps):
+Open **Network Neighborhood -> OneDrive**. The sign-in window shows a **device code**
+(already copied to the clipboard) and a link:
 
-- **Step 1.** Button **"Open registration portal..."** (one-time, about 5
-  minutes, in the Microsoft portal in a browser). An alternate link
-  (*entra.microsoft.com*) is available if the main portal is not reachable.
-- **Step 2.** Paste the **Application (client) ID** into the field, select the
-  account type (common / personal only / organization only), optionally set a
-  local mirror folder -> **"Connect"**.
-- **Step 3.** A device code appears in the same window: click **"Open sign-in
-  page"**, enter the code in the browser, sign in. The window closes itself with
-  **"Done"**. On failure you can press **"Retry"** or **"Cancel"**.
+1. Click **"Open sign-in page"** (or open https://microsoft.com/devicelogin).
+2. Paste the code, sign in with your personal or work/school Microsoft account
+   and consent. The code is valid for 15 minutes.
+3. The window reports **"Done! OneDrive is connected."** - click **Done**.
 
-After that the ClientId is stored in `config.ini` and no repeated sign-in is
-needed (refresh token). To switch accounts: TC -> **Disconnect** (`FsDisconnect`)
-drops the stored tokens, the next access starts the wizard again.
+No registration or configuration is needed: the plugin ships with a Client ID.
+**Settings...** in the same window opens the advanced setup (your own Client ID and
+tenant for restrictive organizations, local mirror folder, registration portal link).
+After the first sign-in no repeated login is needed (refresh token). To switch
+accounts: TC -> **Disconnect** (`FsDisconnect`) drops the stored tokens.
 
 ## App registration
 
-There is no public client_id suitable for a third-party application (device code
-flow + `Files.ReadWrite.All`): first-party Microsoft applications do not allow
-user consent for such scopes. You need your own registration (free, ~5 minutes):
+The plugin ships with a Client ID (`a4b780fd-2872-46a5-86ce-6a00a13c8264`) registered as a
+public client (any directory + personal Microsoft accounts, device code flow,
+`Files.ReadWrite.All`). A client ID is not a secret: one registration serves all users,
+each signs in with their own account. You do not need to register anything.
 
-1. Open <https://aka.ms/msalappregistration> -> **New registration**.
-2. Name: `TC OneDrive`. **Supported account types** -- the important part:
-   - *"Accounts in any organizational directory and personal Microsoft accounts"* --
-     **recommended**: one application works for both personal and work OneDrive;
-   - *"Personal Microsoft accounts only"* -- personal OneDrive only (the plugin
-     switches itself to the `consumers` endpoint);
-   - *"My organization only"* (single tenant) -- one work tenant (`organizations`
-     endpoint; you can put the tenant id into `Tenant`).
-
-   Redirect URI: leave empty -> **Register**. For personal OneDrive the app is
-   still registered in an organization directory -- create a free one on the
-   portal via **"Create a tenant"**.
-3. Copy the **Application (client) ID** -- this is your `ClientId`.
-4. **Authentication** -> **Add a platform** -> *Mobile and desktop
-   applications* -> tick `https://login.microsoftonline.com/common/oauth2/nativeclient`
-   -> **Add**. Then, on the same page, scroll down and **set
-   "Allow public client flows" to "Yes"** -> **Save**. This is **required**:
-   without it sign-in fails with `AADSTS70002` -- the most common error, and the
-   switch is easy to miss.
-5. **API permissions** -> **Add a permission** -> Microsoft Graph -> *Delegated* ->
-   add `Files.ReadWrite.All` and `User.Read` (`offline_access` is already there)
-   -> **Add**. For a work tenant without user consent, an administrator clicks
-   **Grant admin consent**.
-
-The wizard performs these steps with you; this section is for manual setup.
+If your organization blocks third-party apps, register your own (Azure portal, App
+registrations: "Accounts in any organizational directory and personal Microsoft
+accounts", platform "Mobile and desktop applications", **Allow public client flows: Yes**,
+Delegated `Files.ReadWrite.All` + `User.Read`) and enter its Client ID via the
+wizard's **Settings...** button or `ClientId=` in `config.ini`.
 
 ## Configuration
 
