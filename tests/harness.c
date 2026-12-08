@@ -194,6 +194,13 @@ int main(int argc, char** argv)
         static const WCHAR* up  = L"\\tc_onedrive_harness_test\\up.txt";
         static const WCHAR* rn  = L"\\tc_onedrive_harness_test\\renamed.txt";
         WCHAR local[MAX_PATH], down[MAX_PATH]; char buf[600000]; DWORD w; HANDLE hf; int found = 0, i;
+        { WCHAR tp[MAX_PATH]; HANDLE th;
+          if (_wgetenv(L"APPDATA") != NULL) {
+              swprintf(tp, MAX_PATH, L"%ls\\TCOneDrive\\tokens.dat", (WCHAR*)_wgetenv(L"APPDATA"));
+              th = CreateFileW(tp, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+              printf("  tokens.dat %s before listing\n", th != INVALID_HANDLE_VALUE ? "present" : "absent");
+              if (th != INVALID_HANDLE_VALUE) CloseHandle(th);
+          } }
         printf("\n--- E2E: вход (код в plugin.log), ожидание до 15 мин ---\n");
         SetLastError(0); fh = fFF(L"\\", &fd);
         if (fh == INVALID_HANDLE_VALUE) { fErr(err, 1024); printf("  listing failed: '%ls'\n", err); g_fail++; }
@@ -208,6 +215,20 @@ int main(int argc, char** argv)
             fFC(fh);
             CHECK(found > 0, "E2E root is non-empty");
             CHECK(g_empties == 0, "E2E listing has no empty names", "%d empty", g_empties);
+            {
+                WCHAR tp[MAX_PATH], ad[MAX_PATH];
+                LARGE_INTEGER fs; HANDLE th;
+                int have = (_wgetenv(L"APPDATA") != NULL);
+                if (have) {
+                    swprintf(tp, MAX_PATH, L"%ls\\TCOneDrive\\tokens.dat", (WCHAR*)_wgetenv(L"APPDATA"));
+                    th = CreateFileW(tp, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                    fs.QuadPart = 0;
+                    CHECK(th != INVALID_HANDLE_VALUE && GetFileSizeEx(th, &fs) && fs.QuadPart > 100,
+                          "E2E tokens.dat persisted (DPAPI, own format)", "size=%I64d", (long long)fs.QuadPart);
+                    if (th != INVALID_HANDLE_VALUE) CloseHandle(th);
+                }
+                (void)ad;
+            }
             /* mkdir */
             fRm(dir); CHECK(fMk((WCHAR*)dir) == TRUE, "E2E FsMkDirW creates folder");
             /* upload small (<=4 MiB) and large (>4 MiB -> upload session) */

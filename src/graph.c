@@ -646,11 +646,23 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
     ULONGLONG offset = 0;
     DWORD attrs;
 
-    /* (a) локальный файл существует и нет OVERWRITE/RESUME */
+    /* (a) локальный файл существует и нет OVERWRITE/RESUME.
+     * TC предсоздаёт целевой файл (0 байт): такой файл не требует resume —
+     * просто перезаписываем; иначе просим TC решить resume/overwrite. */
     attrs = GetFileAttributesW(local_path);
-    if (attrs != INVALID_FILE_ATTRIBUTES &&
-        !(copy_flags & FS_COPYFLAGS_OVERWRITE) && !resume)
-        return FS_FILE_EXISTSRESUMEALLOWED;
+    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(copy_flags & FS_COPYFLAGS_OVERWRITE) && !resume) {
+        HANDLE hf = CreateFileW(local_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+        LARGE_INTEGER sz;
+        sz.QuadPart = 0;
+        if (hf == INVALID_HANDLE_VALUE || !GetFileSizeEx(hf, &sz) || sz.QuadPart > 0) {
+            if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+            return FS_FILE_EXISTSRESUMEALLOWED;
+        }
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        copy_flags |= FS_COPYFLAGS_OVERWRITE;   /* пустой предсозданный файл */
+    }
 
     /* (b) открыть локальный файл */
     if (resume && attrs != INVALID_FILE_ATTRIBUTES) {
@@ -696,12 +708,10 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
     ctx.progress = progress;
     ctx.plugin_nr = plugin_nr;
 
-    /* первый progress — до старта, percent 0 */
-    if (progress != NULL &&
-        progress(plugin_nr, remote, (WCHAR*)local_path, 0) == 0) {
-        rc = FS_FILE_USERABORT;   /* файл не удаляем (resume) */
-        goto done;
-    }
+    /* первый progress — до старта: результат ИГНОРИРУЕМ (TC возвращает 0 на
+     * нулевом прогрессе при F3/копировании — это не отмена пользователя). */
+    if (progress != NULL)
+        (void)progress(plugin_nr, remote, (WCHAR*)local_path, 0);
 
     /* (c) GET /content без следования за редиректом */
     if (!od_item_url(gpath, L"/content", url, OD_URL_MAX)) {
@@ -779,12 +789,9 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
         goto done;
     }
 
-    /* последний progress — после завершения, percent 100 */
-    if (progress != NULL &&
-        progress(plugin_nr, remote, (WCHAR*)local_path, 100) == 0) {
-        rc = FS_FILE_USERABORT;
-        goto done;
-    }
+    /* последний progress — файл уже записан, отмену не применяем */
+    if (progress != NULL)
+        (void)progress(plugin_nr, remote, (WCHAR*)local_path, 100);
 
     /* (e) MOVE -> удалить удалённый файл (ошибка только в лог) */
     if (copy_flags & FS_COPYFLAGS_MOVE) {
@@ -845,13 +852,9 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
         return FS_FILE_WRITEERROR;
     }
 
-    /* первый progress — до старта, percent 0 */
-    if (progress != NULL &&
-        progress(plugin_nr, (WCHAR*)local_path, remote, 0) == 0) {
-        free(remote);
-        CloseHandle(h);
-        return FS_FILE_USERABORT;
-    }
+    /* первый progress — результат игнорируем (см. download) */
+    if (progress != NULL)
+        (void)progress(plugin_nr, (WCHAR*)local_path, remote, 0);
 
     /* (a) существование, если нет ни OVERWRITE, ни RESUME */
     if (!(copy_flags & FS_COPYFLAGS_OVERWRITE) && !(copy_flags & FS_COPYFLAGS_RESUME)) {

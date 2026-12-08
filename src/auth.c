@@ -524,26 +524,71 @@ done:
     return (*token != NULL) ? TRUE : FALSE;
 }
 
+/* Читает весь tokens.dat (UTF-8 текст "key=value" построчно) в malloc-строку WCHAR.
+ * NULL = нет файла/ошибка чтения. */
+static WCHAR* tokens_read_all(DWORD* out_size)
+{
+    HANDLE h;
+    DWORD size, got = 0;
+    char* raw;
+    WCHAR* text;
+    LARGE_INTEGER sz;
+    if (out_size)
+        *out_size = 0;
+    h = CreateFileW(g_cfg.token_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return NULL;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
+        CloseHandle(h);
+        return NULL;
+    }
+    size = (DWORD)sz.QuadPart;
+    raw = (char*)malloc(size + 1);
+    if (raw == NULL) { CloseHandle(h); return NULL; }
+    if (!ReadFile(h, raw, size, &got, NULL) || got != size) { free(raw); CloseHandle(h); return NULL; }
+    CloseHandle(h);
+    raw[size] = 0;
+    text = od_utf8_to_wide_alloc(raw);
+    SecureZeroMemory(raw, size);
+    free(raw);
+    if (text && out_size)
+        *out_size = size;
+    return text;
+}
+
+/* Значение key из текста tokens.dat (malloc). NULL = нет ключа/пусто. */
+static WCHAR* tokens_lookup(const WCHAR* text, const WCHAR* key)
+{
+    size_t klen = wcslen(key);
+    const WCHAR* p = text;
+    while (p && *p) {
+        const WCHAR* eol = wcschr(p, L'\n');
+        size_t len = eol ? (size_t)(eol - p) : wcslen(p);
+        if (len > klen && p[klen] == L'=' && wcsncmp(p, key, klen) == 0) {
+            WCHAR* v = (WCHAR*)malloc((len - klen) * sizeof(WCHAR));
+            if (v == NULL) return NULL;
+            memcpy(v, p + klen + 1, (len - klen - 1) * sizeof(WCHAR));
+            v[len - klen - 1] = 0;
+            return v;
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return NULL;
+}
+
 static WCHAR* read_token_value(const WCHAR* key)
 {
-    DWORD cap = 4096;
-
-    while (cap <= OD_TOK_VALUE_MAX_CHARS) {
-        WCHAR* value = (WCHAR*)malloc((size_t)cap * sizeof(WCHAR));
-        DWORD len;
-        if (value == NULL)
-            return NULL;
-        len = GetPrivateProfileStringW(OD_TOK_SECTION, key, L"", value, cap,
-                                       g_cfg.token_path);
-        if (len < cap - 1)
-            return value;
-        free(value);
-        if (cap > OD_TOK_VALUE_MAX_CHARS / 2)
-            break;
-        cap *= 2;
-    }
-    od_log(OD_LOG_ERROR, L"tokens.dat: stored token is too large");
-    return NULL;
+    WCHAR* text = tokens_read_all(NULL);
+    WCHAR* v;
+    if (text == NULL)
+        return NULL;
+    v = tokens_lookup(text, key);
+    SecureZeroMemory(text, (wcslen(text) + 1) * sizeof(WCHAR));
+    free(text);
+    if (v == NULL)
+        return (WCHAR*)calloc(1, sizeof(WCHAR));   /* ключа нет -> пустое значение */
+    return v;
 }
 
 static BOOL token_file_acl_ready(void)
@@ -606,17 +651,74 @@ static BOOL save_tokens_locked(void)
         goto done;
 
     ull_to_wdec(g_expires_at, num, 32);
-    if (!WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_ACCESS, access,
-                                    g_cfg.token_path) ||
-        !WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_REFRESH, refresh,
-                                    g_cfg.token_path) ||
-        !WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_EXPIRES, num,
-                                    g_cfg.token_path) ||
-        !WritePrivateProfileStringW(OD_TOK_SECTION, OD_TOK_SCOPE, g_scope,
-                                    g_cfg.token_path) ||
-        !WritePrivateProfileStringW(NULL, NULL, NULL, g_cfg.token_path)) {
-        od_log(OD_LOG_ERROR, L"Не удалось безопасно записать tokens.dat");
-        goto done;
+    /* Собственный текстовый формат: значения DPAPI-hex, ключи в открытом виде.
+     * Пишем через WriteFile (profile API не подходит: длинные значения). */
+    {
+        WCHAR* body;
+        size_t need = 0;
+        WCHAR* strings[4];
+        const WCHAR* keys[4] = { OD_TOK_ACCESS, OD_TOK_REFRESH, OD_TOK_EXPIRES, OD_TOK_SCOPE };
+        int i;
+        HANDLE h;
+        DWORD written = 0;
+        char* utf8;
+        int bytes;
+
+        strings[0] = access; strings[1] = refresh; strings[2] = num;
+        strings[3] = (g_scope != NULL) ? g_scope : (WCHAR*)L"";
+        for (i = 0; i < 4; i++)
+            need += wcslen(keys[i]) + 1 + wcslen(strings[i] ? strings[i] : L"") + 1;
+        need += 1;
+        body = (WCHAR*)malloc(need * sizeof(WCHAR));
+        if (body == NULL) {
+            od_log(OD_LOG_ERROR, L"tokens.dat: out of memory");
+            goto done;
+        }
+        {
+            WCHAR* pos = body;
+            size_t left = need;
+            body[0] = 0;
+            for (i = 0; i < 4; i++) {
+                int n = _snwprintf(pos, left, L"%ls=%ls\n", keys[i],
+                                   (strings[i] != NULL) ? strings[i] : L"");
+                if (n < 0 || (size_t)n >= left) {
+                    SecureZeroMemory(body, need * sizeof(WCHAR));
+                    free(body);
+                    od_log(OD_LOG_ERROR, L"tokens.dat: buffer overflow guard");
+                    goto done;
+                }
+                pos += n;
+                left -= (size_t)n;
+            }
+        }
+        bytes = WideCharToMultiByte(CP_UTF8, 0, body, -1, NULL, 0, NULL, NULL);
+        utf8 = (bytes > 0) ? (char*)malloc((size_t)bytes) : NULL;
+        if (utf8 == NULL || od_wide_to_utf8(body, utf8, bytes) <= 0) {
+            free(utf8);
+            SecureZeroMemory(body, need * sizeof(WCHAR));
+            free(body);
+            od_log(OD_LOG_ERROR, L"tokens.dat: UTF-8 conversion failed");
+            goto done;
+        }
+        SecureZeroMemory(body, need * sizeof(WCHAR));
+        free(body);
+
+        h = CreateFileW(g_cfg.token_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE ||
+            !WriteFile(h, utf8, (DWORD)(bytes - 1), &written, NULL) ||
+            written != (DWORD)(bytes - 1)) {
+            od_log(OD_LOG_ERROR, L"tokens.dat: write failed: %lu (wrote %lu of %d)",
+                   (unsigned long)GetLastError(), (unsigned long)written, bytes - 1);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            SecureZeroMemory(utf8, (size_t)bytes);
+            free(utf8);
+            goto done;
+        }
+        FlushFileBuffers(h);
+        CloseHandle(h);
+        SecureZeroMemory(utf8, (size_t)bytes);
+        free(utf8);
     }
     ok = TRUE;
 
@@ -1309,10 +1411,12 @@ static BOOL load_tokens_locked(void)
     free(g_access);
     g_access = access;
 
-    GetPrivateProfileStringW(OD_TOK_SECTION, OD_TOK_SCOPE, L"", buf, 4096, g_cfg.token_path);
+    { WCHAR* t = tokens_read_all(NULL); WCHAR* v = t ? tokens_lookup(t, OD_TOK_SCOPE) : NULL;
+      lstrcpynW(buf, v ? v : L"", 4096); free(v); if (t) { SecureZeroMemory(t, (wcslen(t)+1)*sizeof(WCHAR)); free(t); } }
     free(g_scope);
     g_scope = (buf[0] != 0) ? od_wcsdup(buf) : od_wcsdup(OD_AUTH_SCOPE);
-    GetPrivateProfileStringW(OD_TOK_SECTION, OD_TOK_EXPIRES, L"", buf, 4096, g_cfg.token_path);
+    { WCHAR* t = tokens_read_all(NULL); WCHAR* v = t ? tokens_lookup(t, OD_TOK_EXPIRES) : NULL;
+      lstrcpynW(buf, v ? v : L"", 4096); free(v); if (t) { SecureZeroMemory(t, (wcslen(t)+1)*sizeof(WCHAR)); free(t); } }
     if (buf[0] != 0)
         g_expires_at = wdec_to_ull(buf);
 
