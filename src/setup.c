@@ -75,9 +75,11 @@ static void od_open_url(HWND hwnd, const WCHAR* uri)
 {
     HINSTANCE h = ShellExecuteW(hwnd, L"open", uri, NULL, NULL, SW_SHOWNORMAL);
     if ((INT_PTR)h <= 32) {
-        WCHAR msg[1024];
-        swprintf(msg, 1024, L"Could not open the browser automatically. Copy this link manually:\n\n%ls", uri);
-        MessageBoxW(hwnd, msg, L"Total Commander - OneDrive", MB_OK | MB_ICONINFORMATION);
+        WCHAR msg[OD_URL_MAX + 128];
+        _snwprintf(msg, (sizeof(msg) / sizeof(msg[0])) - 1,
+                   L"Could not open the browser automatically. Copy this link manually:\n\n%ls", uri);
+        msg[(sizeof(msg) / sizeof(msg[0])) - 1] = 0;
+        MessageBoxW(hwnd, msg, L"OneDrive - Total Commander", MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -133,24 +135,24 @@ typedef struct {
 } OD_WND_ARG;
 
 /* Инструкция регистрации (5 шагов, README «Регистрация приложения»). */
-static const WCHAR* const g_instr[5] = {
+static const WCHAR* const g_instr_text =
     L"1. Sign in to the portal with a work or school account and click \"New registration\". "
       L"For personal OneDrive the app is still registered in an organization directory "
       L"(create a free one on the portal via \"Create a tenant\"); the account type "
-      L"\"Accounts in any directory\" will then also admit personal accounts.",
+      L"\"Accounts in any directory\" will then also admit personal accounts.\n"
     L"2. Name: TC OneDrive. Supported account types (IMPORTANT): \"Accounts in any "
       L"organizational directory and personal Microsoft accounts\" - works for both "
       L"work/school and personal OneDrive. \"Personal Microsoft accounts only\" is "
       L"fine for personal OneDrive; \"My organization only\" for a single work tenant. "
-      L"Redirect URI: leave empty. Click Register.",
-    L"3. Copy the \"Application (client) ID\" - this is your Client ID; paste it into the field below.",
+      L"Redirect URI: leave empty. Click Register.\n"
+    L"3. Copy the \"Application (client) ID\" - this is your Client ID; paste it into the field below.\n"
     L"4. Authentication > Add a platform > Mobile and desktop applications > tick "
       L"https://login.microsoftonline.com/common/oauth2/nativeclient > Add. Then on the "
       L"same page scroll down: 'Allow public client flows' = Yes > Save. REQUIRED: "
-      L"without it sign-in fails with AADSTS70002.",
+      L"without it sign-in fails with AADSTS70002.\n"
     L"5. API permissions → Add a permission → Microsoft Graph → Delegated → "
-      L"Files.ReadWrite.All and User.Read > Add a permission.",
-};
+      L"Files.ReadWrite.All and User.Read > Add a permission.";
+
 
 /* Tenant для combobox: индекс -> строка. */
 static const WCHAR* const g_tenants[3] = {
@@ -344,16 +346,10 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 34, 220, 26, IDC_PORTAL);
     st->h_portal_alt = od_mk(hwnd, L"BUTTON", L"Alternate link (entra.microsoft.com)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 240, 34, 250, 26, IDC_PORTAL_ALT);
-    /* Инструкция показывается всегда, одним блоком с переносом строк. */
-    {
-        WCHAR all[1024]; int i; all[0] = 0;
-        for (i = 0; i < 5; i++) {
-            lstrcatW(all, g_instr[i]);
-            if (i < 4) lstrcatW(all, L"\n");
-        }
-        st->h_instr[0] = od_mk(hwnd, L"STATIC", all,
-            WS_CHILD | WS_VISIBLE, 12, 68, 536, 240, 0);
-    }
+    /* Инструкция показывается всегда, одним блоком с переносом строк
+     * (статическая строка: склейка в стековый буфер переполняла его). */
+    st->h_instr[0] = od_mk(hwnd, L"STATIC", g_instr_text,
+        WS_CHILD | WS_VISIBLE, 12, 68, 536, 240, 0);
 
     /* --- Шаг 2: ClientId + tenant + «Подключить» --- */
     st->h_step2 = od_mk(hwnd, L"STATIC",
