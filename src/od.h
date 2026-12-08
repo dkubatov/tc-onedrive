@@ -210,6 +210,11 @@ void od_auth_set_ui(const OD_AUTH_UI* ui);
  * (od_set_error заполнена). Потокобезопасно (внутри — g_auth_cs). */
 int  od_auth_login(void);
 
+/* Мастер подключения (setup.c): 1 = вход выполнен/настройки сохранены. */
+int  od_setup_run(HWND parent);
+/* Только настройки (без входа): зеркало, свой ClientId/тенант. */
+int  od_setup_run_settings(HWND parent);
+
 /* Записать строковое значение в [onedrive] config.ini. 1 = ok. */
 int od_config_save_value(const WCHAR* key, const WCHAR* value);
 

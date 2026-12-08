@@ -634,8 +634,30 @@ static void test_config_save_value(void)
     TEST("MirrorDir persisted to config.ini", wcscmp(buf, L"C:\\mirror") == 0);
     TEST("od_config_save_value empty clears", od_config_save_value(L"MirrorDir", L"") == 1 && g_cfg.mirror_dir[0] == 0);
 }
+
+static void test_mirror_move(void)
+{
+    WCHAR old[MAX_PATH], nw[MAX_PATH], sub[MAX_PATH], f[MAX_PATH], f2[MAX_PATH], docs[MAX_PATH];
+    HANDLE h; DWORD w;
+    swprintf(old, MAX_PATH, L"%ls\\m_old", (WCHAR*)_wgetenv(L"TEMP"));
+    swprintf(nw, MAX_PATH, L"%ls\\m_new", (WCHAR*)_wgetenv(L"TEMP"));
+    swprintf(sub, MAX_PATH, L"%ls\\Docs", old);
+    CreateDirectoryW(old, NULL); CreateDirectoryW(sub, NULL);
+    swprintf(f, MAX_PATH, L"%ls\\a.txt", sub);
+    h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, "abc", 3, &w, NULL); CloseHandle(h);
+    TEST("mirror move: returns 1", od_mirror_move(old, nw) == 1);
+    swprintf(f2, MAX_PATH, L"%ls\\Docs\\a.txt", nw);
+    TEST("mirror move: file moved with subfolders", GetFileAttributesW(f2) != INVALID_FILE_ATTRIBUTES);
+    TEST("mirror move: source removed", GetFileAttributesW(f) == INVALID_FILE_ATTRIBUTES);
+    DeleteFileW(f2);
+    swprintf(docs, MAX_PATH, L"%ls\\Docs", nw); RemoveDirectoryW(docs); RemoveDirectoryW(nw); RemoveDirectoryW(sub); RemoveDirectoryW(old);
+    TEST("mirror move: same dir -> no-op ok", od_mirror_move(nw, nw) == 1);
+    TEST("mirror move: empty old -> ok", od_mirror_move(L"", nw) == 1);
+}
+
 int main(void)
 {
+    test_mirror_move();
     test_config_save_value();
     test_wizard_instruction_text();
     printf("== tc-onedrive unit tests (pure logic) ==\n");

@@ -47,7 +47,7 @@ static const char* g_exports[] = {
     "FsFindNext","FsFindNextW","FsFindClose","FsGetFile","FsGetFileW","FsPutFile","FsPutFileW",
     "FsMkDir","FsMkDirW","FsRemoveDir","FsRemoveDirW","FsDeleteFile","FsDeleteFileW",
     "FsRenMovFile","FsRenMovFileW","FsDisconnect","FsDisconnectW","FsStatusInfo","FsStatusInfoW",
-    "FsGetBackgroundFlags","FsLastError","FsLastErrorW" };
+    "FsGetBackgroundFlags","FsLastError","FsLastErrorW","FsExecuteFile","FsExecuteFileW" };
 
 /* ---------- UI-тесты мастера (TC_UI=1; нужен дисплей — Windows или Wine+Xvfb) ---------- */
 static WCHAR g_ui_log[4096]; static int g_ui_fail = 0, g_ui_pass = 0;
@@ -102,12 +102,12 @@ int main(int argc, char** argv)
     is_wine = (GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != NULL);
     printf("plugin loaded%s\n", is_wine ? " (wine)" : " (native windows)");
 
-    for (i = 0; i < 28; i++)
+    for (i = 0; i < 30; i++)
         if (!GetProcAddress(h, g_exports[i])) { printf("  missing export: %s\n", g_exports[i]); missing++; }
-    CHECK(missing == 0, "all 28 exports resolvable", "%d missing", missing);
+    CHECK(missing == 0, "all 30 exports resolvable", "%d missing", missing);
     /* функций-заглушек быть не должно: лишние экспорты тоже проверим */
-    CHECK(!GetProcAddress(h, "FsSetAttrW") && !GetProcAddress(h, "FsExecuteFileW"),
-          "no stub exports (FsSetAttrW/FsExecuteFileW absent)");
+    CHECK(!GetProcAddress(h, "FsSetAttrW") && !GetProcAddress(h, "FsSetTimeW"),
+          "no stub exports (FsSetAttrW/FsSetTimeW absent)");
 
     fInit = (tInitW)GetProcAddress(h, "FsInitW");
     fRoot = (tRootW)GetProcAddress(h, "FsGetDefRootNameW");

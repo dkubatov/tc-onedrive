@@ -22,6 +22,26 @@
 void __stdcall FsGetDefRootNameW(WCHAR* DefRootName, int maxlen);
 int  __stdcall FsLastError(char* Error, int maxlen);
 int  __stdcall FsLastErrorW(WCHAR* Error, int maxlen);
+int  __stdcall FsExecuteFile(HWND MainWin, char* RemoteName, char* Verb);
+int  __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb);
+
+/* Виртуальные элементы корня: настройки и выход (двойной клик -> FsExecuteFile). */
+#define OD_VIRT_COUNT 2
+static const WCHAR* const g_virt[OD_VIRT_COUNT] = { L"OneDrive settings", L"Sign out" };
+static BOOL od_is_virt(const WCHAR* gpath)
+{
+    int i;
+    for (i = 0; i < OD_VIRT_COUNT; i++)
+        if (wcscmp(gpath, g_virt[i]) == 0)
+            return TRUE;
+    return FALSE;
+}
+static void fill_virt(int i, WIN32_FIND_DATAW* fd)
+{
+    ZeroMemory(fd, sizeof(*fd));
+    fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+    lstrcpynW(fd->cFileName, g_virt[i], MAX_PATH);
+}
 
 /* src/setup.c — мастер подключения */
 const OD_AUTH_UI* od_setup_ui(void);
@@ -215,6 +235,8 @@ static void find_data_w_to_a(const WIN32_FIND_DATAW* w, WIN32_FIND_DATAA* a)
 typedef struct {
     OD_LIST* list;
     int      idx;
+    int      virt;        /* сколько виртуальных элементов отдать до реальных */
+    int      vidx;
 } OD_SEARCH;
 
 /* ------------------------------------------------------------------ */
@@ -364,8 +386,13 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
     }
     h->list = list;
     h->idx  = 0;
+    h->virt = (gpath[0] == 0) ? OD_VIRT_COUNT : 0;   /* служебные элементы — только в корне */
+    h->vidx = 0;
 
-    if (od_graph_list_count(list) > 0) {
+    if (h->virt > 0) {
+        fill_virt(0, FindData);
+        h->vidx = 1;
+    } else if (od_graph_list_count(list) > 0) {
         fill_find_data_w(od_graph_list_item(list, 0), FindData);
         h->idx = 1;
     } else {
@@ -416,6 +443,11 @@ BOOL __stdcall FsFindNextW(HANDLE Hdl, WIN32_FIND_DATAW* FindData)
         return FALSE;
     }
 
+    if (h->vidx < h->virt) {
+        fill_virt(h->vidx, FindData);
+        h->vidx++;
+        return TRUE;
+    }
     for (;;) {
         count = od_graph_list_count(h->list);
         if (h->idx < count) {
@@ -591,6 +623,10 @@ BOOL __stdcall FsDeleteFileW(WCHAR* RemoteName)
         od_set_error(L"Invalid path: %ls", RemoteName);
         return FALSE;
     }
+    if (od_is_virt(gpath)) {
+        od_set_error(L"This is a built-in item and cannot be deleted");
+        return FALSE;
+    }
     return od_graph_delete(gpath);
 }
 
@@ -658,6 +694,42 @@ void __stdcall FsStatusInfo(char* RemoteDir, int InfoStartEnd,
 /* ------------------------------------------------------------------ */
 /* FsGetBackgroundFlags / FsLastError                                  */
 /* ------------------------------------------------------------------ */
+int __stdcall FsExecuteFileW(HWND MainWin, WCHAR* RemoteName, WCHAR* Verb)
+{
+    WCHAR gpath[OD_PATHBUF];
+    if (RemoteName == NULL)
+        return FS_EXEC_ERROR;
+    if (!od_tc_to_graph_path(RemoteName, gpath, OD_PATHBUF))
+        return FS_EXEC_ERROR;
+    od_log(OD_LOG_INFO, L"ExecuteFile: '%ls' verb=%ls", RemoteName, Verb ? Verb : L"(null)");
+    if (Verb != NULL && _wcsicmp(Verb, L"open") == 0) {
+        if (wcscmp(gpath, g_virt[0]) == 0) {         /* OneDrive settings */
+            od_config_load();
+            od_setup_run_settings(MainWin);
+            return FS_EXEC_OK;
+        }
+        if (wcscmp(gpath, g_virt[1]) == 0) {         /* Sign out */
+            od_config_load();
+            od_auth_logout();
+            MessageBoxW(MainWin, L"Signed out of OneDrive. Open the folder again to sign in.",
+                        L"OneDrive - Total Commander", MB_OK | MB_ICONINFORMATION);
+            return FS_EXEC_OK;
+        }
+        return FS_EXEC_YOURSELF;                    /* обычный файл: TC скачает и откроет */
+    }
+    return FS_EXEC_OK;                              /* properties/quote не поддерживаем */
+}
+
+int __stdcall FsExecuteFile(HWND MainWin, char* RemoteName, char* Verb)
+{
+    WCHAR wremote[OD_PATHBUF], wverb[32];
+    if (!ansi_to_wide(RemoteName, wremote, OD_PATHBUF))
+        return FS_EXEC_ERROR;
+    if (!ansi_to_wide(Verb ? Verb : "", wverb, 32))
+        wverb[0] = 0;
+    return FsExecuteFileW(MainWin, wremote, wverb);
+}
+
 int __stdcall FsGetBackgroundFlags(void)
 {
     /* BG_DOWNLOAD=1, BG_UPLOAD=2 (fsplugin.h); функции потокобезопасны */

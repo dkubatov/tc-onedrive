@@ -147,6 +147,7 @@ typedef struct {
     HWND h_step3, h_uri, h_openlogin, h_codelabel, h_code;
     HWND h_mirror_label, h_mirror, h_settings;
     HWND h_status, h_cfg, h_retry, h_done, h_cancel;
+    WCHAR mirror_old[MAX_PATH];   /* зеркало на момент открытия окна */
 } OD_SETUP_STATE;
 
 /* Сообщение WM_OD_CODE: копии строк, владелец — окно (WndProc). */
@@ -191,6 +192,7 @@ static const WCHAR* const g_tenants[3] = {
 static OD_SETUP_STATE g_st;
 static OD_AUTH_UI     g_ui;              /* ctx = &g_st */
 static INIT_ONCE      g_once = INIT_ONCE_STATIC_INIT;
+static BOOL           g_settings_only;   /* режим «только настройки» */
 static ATOM           g_cls;              /* регистрация класса под g_st.cs */
 
 static LRESULT CALLBACK od_wnd_proc(HWND, UINT, WPARAM, LPARAM);
@@ -398,6 +400,7 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     st->h_mirror_label = od_mk(hwnd, L"STATIC",
         L"Local mirror folder (optional): every downloaded file is also copied here, keeping the cloud folder structure",
         WS_CHILD | WS_VISIBLE, 12, 374, 536, 20, 0);
+    lstrcpynW(st->mirror_old, g_cfg.mirror_dir, MAX_PATH);
     st->h_mirror = od_mk(hwnd, L"EDIT", g_cfg.mirror_dir,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 12, 396, 498, 24, IDC_MIRROR);
     st->h_connect = od_mk(hwnd, L"BUTTON", L"Connect",
@@ -461,6 +464,80 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
 /* Переключить окно к шагу 3 (скрыть шаги 1-2). Поток окна. */
 /* Из шага 3 обратно к настройкам (свой ClientId / тенант / зеркало). */
 static void od_start_worker(HWND hwnd, OD_SETUP_STATE* st);
+
+/* Перенос содержимого зеркала old -> new (SHFileOperation, работает между дисками).
+ * 1 = успешно (или нечего переносить), 0 = ошибка (в лог). */
+int od_mirror_move(const WCHAR* old_dir, const WCHAR* new_dir)
+{
+    WCHAR spec[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    int moved = 0, failed = 0;
+    if (old_dir == NULL || new_dir == NULL || old_dir[0] == 0 || new_dir[0] == 0 ||
+        _wcsicmp(old_dir, new_dir) == 0)
+        return 1;
+    CreateDirectoryW(new_dir, NULL);
+    swprintf(spec, MAX_PATH, L"%ls\\*", old_dir);
+    h = FindFirstFileW(spec, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return 1;                 /* пусто или нет каталога */
+    do {
+        WCHAR from[MAX_PATH + 2], to[MAX_PATH + 2];
+        SHFILEOPSTRUCTW op;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+            continue;
+        swprintf(src, MAX_PATH, L"%ls\\%ls", old_dir, fd.cFileName);
+        swprintf(dst, MAX_PATH, L"%ls\\%ls", new_dir, fd.cFileName);
+        memset(from, 0, sizeof(from)); memset(to, 0, sizeof(to));
+        lstrcpynW(from, src, MAX_PATH);
+        lstrcpynW(to, dst, MAX_PATH);
+        memset(&op, 0, sizeof(op));
+        op.wFunc = FO_MOVE;
+        op.pFrom = from;
+        op.pTo = to;
+        op.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_SILENT | FOF_NOERRORUI;
+        if (SHFileOperationW(&op) == 0 && GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES)
+            moved++;
+        else {
+            failed++;
+            od_log(OD_LOG_ERROR, L"mirror move failed: %ls -> %ls", src, dst);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    od_log(OD_LOG_INFO, L"mirror moved %d items (%d failed): %ls -> %ls", moved, failed, old_dir, new_dir);
+    return failed == 0;
+}
+
+/* Применить смену каталога зеркала: спросить про перенос содержимого. */
+static void od_mirror_apply(HWND hwnd, const WCHAR* old_dir, const WCHAR* new_dir)
+{
+    if (old_dir == NULL || new_dir == NULL || wcscmp(old_dir, new_dir) == 0)
+        return;
+    if (old_dir[0] == 0 || new_dir[0] == 0)
+        return;                   /* включение/выключение зеркала — переносить нечего */
+    {
+        WIN32_FIND_DATAW fd; WCHAR spec[MAX_PATH]; HANDLE h; BOOL nonempty = FALSE;
+        swprintf(spec, MAX_PATH, L"%ls\\*", old_dir);
+        h = FindFirstFileW(spec, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) { nonempty = TRUE; break; }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (!nonempty)
+            return;
+        if (MessageBoxW(hwnd, L"The mirror folder has changed.\n\nMove the existing mirror content to the new folder?",
+                        L"OneDrive - Total Commander", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            HCURSOR c = SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+            ShowCursor(TRUE);
+            if (od_mirror_move(old_dir, new_dir))
+                RemoveDirectoryW(old_dir);   /* только если опустел */
+            ShowCursor(FALSE);
+            SetCursor(c);
+        }
+    }
+}
 static void od_enter_setup(HWND hwnd, OD_SETUP_STATE* st)
 {
     int i;
@@ -643,6 +720,13 @@ static void od_on_connect(HWND hwnd, OD_SETUP_STATE* st)
         od_trim_w(mirror);
         if (!od_config_save_value(L"MirrorDir", mirror))
             od_log(OD_LOG_ERROR, L"setup: MirrorDir not saved");
+        od_mirror_apply(hwnd, st->mirror_old, mirror);
+        lstrcpynW(st->mirror_old, mirror, MAX_PATH);
+    }
+    if (g_settings_only) {           /* только настройки: закрыть после сохранения */
+        st->result = TRUE;
+        DestroyWindow(hwnd);
+        return;
     }
     od_log(OD_LOG_INFO, L"setup: Client ID saved, starting sign-in");
 
@@ -1164,8 +1248,14 @@ int od_setup_run(HWND parent)
 
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
+    if (g_settings_only) {             /* только настройки: шаги 1-2, кнопка Save */
+        od_enter_setup(hwnd, st);
+        SetWindowTextW(st->h_connect, L"Save");
+        SetWindowTextW(st->h_step1, L"Settings: Client ID, tenant, local mirror folder");
+        SetFocus(st->h_mirror);
+    }
     /* ClientId уже известен (вшит по умолчанию или сохранён) — сразу к входу. */
-    if (g_cfg.client_id[0] != 0) {
+    else if (g_cfg.client_id[0] != 0) {
         od_enter_step3(hwnd, st);
         od_start_worker(hwnd, st);
     } else
@@ -1185,5 +1275,12 @@ int od_setup_run(HWND parent)
         od_pump_wait(st->ev_worker_done);
 
     od_log(OD_LOG_INFO, L"setup: wizard finished, result=%d", st->result ? 1 : 0);
+    g_settings_only = FALSE;
     return st->result ? 1 : 0;
+}
+
+int od_setup_run_settings(HWND parent)
+{
+    g_settings_only = TRUE;
+    return od_setup_run(parent);
 }

@@ -11,6 +11,8 @@ EXPORTS
     FsFindNext
     FsFindNextW
     FsFindClose
+    FsExecuteFile
+    FsExecuteFileW
     FsGetFile
     FsGetFileW
     FsPutFile

@@ -49,10 +49,16 @@ Open **Network Neighborhood -> OneDrive**. The sign-in window shows a **device c
 3. The window reports **"Done! OneDrive is connected."** - click **Done**.
 
 No registration or configuration is needed: the plugin ships with a Client ID.
-**Settings...** in the same window opens the advanced setup (your own Client ID and
-tenant for restrictive organizations, local mirror folder, registration portal link).
-After the first sign-in no repeated login is needed (refresh token). To switch
-accounts: TC -> **Disconnect** (`FsDisconnect`) drops the stored tokens.
+After the first sign-in no repeated login is needed (refresh token).
+
+### Built-in items in the OneDrive root
+
+| Item | Double-click |
+|---|---|
+| **OneDrive settings** | opens the settings window at any time: your own Client ID and tenant (for restrictive organizations), the local mirror folder, the registration portal link. **Save** applies the changes without signing in again. |
+| **Sign out** | drops the stored tokens (same as TC -> Disconnect); the next access shows the device code window. |
+
+Both items cannot be deleted or renamed.
 
 ## App registration
 
@@ -80,7 +86,7 @@ File `%APPDATA%\TCOneDrive\config.ini` (created automatically), section
 | `ChunkSize`    | `5242880`  | upload session chunk size, bytes                                   |
 | `LogLevel`     | `1`        | 0 off, 1 errors, 2 info, 3 debug (written to `plugin.log`)          |
 | `NoMessageBox` | `0`        | `1` = device-code sign-in without a dialog (headless; the code is written to `plugin.log`) |
-| `MirrorDir`    | *(empty)*  | local mirror folder; a copy of every file downloaded from OneDrive is saved here under its relative path (subfolders are created automatically, e.g. `C:\Users\me\OneDriveMirror\Docs\a.txt`). Empty = disabled. Mirror errors are logged to `plugin.log` and never abort the download. |
+| `MirrorDir`    | *(empty)*  | local mirror folder; a copy of every file downloaded from OneDrive is saved here under its relative path (subfolders are created automatically, e.g. `C:\Users\me\OneDriveMirror\Docs\a.txt`). Empty = disabled. Mirror errors are logged to `plugin.log` and never abort the download. Change it any time via **OneDrive settings**: if the old folder has content, you are asked whether to move it to the new location (works across drives). |
 
 Example:
 
@@ -131,7 +137,7 @@ Release gate -- `tests/run_all.sh` (exit code 0 = release allowed):
 - build both architectures with 0 warnings (`-Wall`);
 - exported symbols of `onedrive.wfx` / `onedrive.wfx64` exactly match
   `src/onedrive.def`;
-- unit tests (`tests/test_unit.c`): 141 passed, 0 failed;
+- unit tests (`tests/test_unit.c`): 146 passed, 0 failed;
 - plugin API harness (`tests/harness.c`): 16 passed, 0 failed, for both x64 and
   x86.
 
