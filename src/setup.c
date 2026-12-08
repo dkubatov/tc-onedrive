@@ -496,12 +496,17 @@ static DWORD WINAPI od_login_worker(LPVOID param)
     (void)param;
     ok = od_auth_login();
 
-    od_log(OD_LOG_DEBUG, L"setup: worker od_auth_login -> %d", ok);
+    /* od_get_error() потоково-локален: рабочий поток обязан передать текст окну. */
+    if (!ok)
+        od_log(OD_LOG_ERROR, L"setup: sign-in failed: %ls", od_get_error());
 
     EnterCriticalSection(&st->cs);
     hwnd = st->hwnd;
-    if (hwnd != NULL)
-        PostMessageW(hwnd, WM_OD_RESULT, (WPARAM)ok, 0);
+    if (hwnd != NULL) {
+        WCHAR* err = ok ? NULL : od_dup_w(od_get_error());
+        if (!PostMessageW(hwnd, WM_OD_RESULT, (WPARAM)ok, (LPARAM)err))
+            free(err);
+    }
     LeaveCriticalSection(&st->cs);
     SetEvent(st->ev_worker_done);
     return 0;
@@ -743,8 +748,11 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
 
     case WM_OD_RESULT: {
         int ok = (int)wParam;
-        if (st == NULL || st->phase != 1)
+        WCHAR* err = (WCHAR*)lParam;   /* malloc-копия от worker (или NULL) */
+        if (st == NULL || st->phase != 1) {
+            free(err);
             return 0;                 /* повторный done()/worker — игнорируем */
+        }
         KillTimer(hwnd, OD_TIMER_ID);
         if (ok) {
             WCHAR buf[MAX_PATH + 64];
@@ -765,12 +773,15 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
         } else {
             st->phase = 2;
             st->status_error = 1;
-            SetWindowTextW(st->h_status, od_get_error());
+            SetWindowTextW(st->h_status, (err != NULL && err[0]) ? err
+                             : (st->cancel_req ? L"Cancelled" : L"Unknown error"));
+            od_log(OD_LOG_INFO, L"setup: status shown: %ls", (err != NULL) ? err : L"(none)");
             ShowWindow(st->h_cfg, SW_HIDE);
             ShowWindow(st->h_done, SW_HIDE);
             ShowWindow(st->h_retry, SW_SHOWNORMAL);
             SetFocus(st->h_retry);
         }
+        free(err);
         return 0;
     }
 
