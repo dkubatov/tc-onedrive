@@ -59,7 +59,7 @@
 
 /* Геометрия окна (client area) */
 #define OD_WIN_CX 560
-#define OD_WIN_CY 510
+#define OD_WIN_CY 625
 
 /* Таймер обратного отсчёта */
 #define OD_TIMER_ID 1
@@ -112,7 +112,7 @@ typedef struct {
     WCHAR  cur_uri[OD_URL_MAX]; /* URI входа (поток окна)               */
 
     /* HWND контролов: валидны только в потоке окна */
-    HWND h_step1, h_portal, h_details, h_instr[5];
+    HWND h_step1, h_portal, h_portal_alt, h_instr[1];
     HWND h_step2, h_client, h_tenant, h_connect;
     HWND h_step3, h_uri, h_openlogin, h_codelabel, h_code;
     HWND h_status, h_cfg, h_retry, h_done, h_cancel;
@@ -338,64 +338,65 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
         WS_CHILD | WS_VISIBLE, 12, 10, 536, 20, 0);
     st->h_portal = od_mk(hwnd, L"BUTTON", L"Open registration portal...",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 34, 220, 26, IDC_PORTAL);
-    (void)od_mk(hwnd, L"BUTTON", L"Alternate link (entra.microsoft.com)",
+    st->h_portal_alt = od_mk(hwnd, L"BUTTON", L"Alternate link (entra.microsoft.com)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 240, 34, 250, 26, IDC_PORTAL_ALT);
-    st->h_details = od_mk(hwnd, L"BUTTON", L"Show instructions",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-        12, 68, 180, 20, IDC_DETAILS);
-    for (i = 0; i < 5; i++) {
-        st->h_instr[i] = od_mk(hwnd, L"STATIC", g_instr[i],
-            WS_CHILD | SS_EDITCONTROL, 28, 94 + i * 28, 524, 26, 0);
+    /* Инструкция показывается всегда, одним блоком с переносом строк. */
+    {
+        WCHAR all[1024]; int i; all[0] = 0;
+        for (i = 0; i < 5; i++) {
+            lstrcatW(all, g_instr[i]);
+            if (i < 4) lstrcatW(all, L"\n");
+        }
+        st->h_instr[0] = od_mk(hwnd, L"STATIC", all,
+            WS_CHILD | WS_VISIBLE, 12, 68, 536, 240, 0);
     }
 
     /* --- Шаг 2: ClientId + tenant + «Подключить» --- */
     st->h_step2 = od_mk(hwnd, L"STATIC",
         L"2. Paste the Application (client) ID",
-        WS_CHILD | WS_VISIBLE, 12, 242, 536, 20, 0);
+        WS_CHILD | WS_VISIBLE, 12, 320, 536, 20, 0);
     st->h_client = od_mk(hwnd, L"EDIT", g_cfg.client_id,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER |
-        ES_AUTOHSCROLL | ES_UPPERCASE, 12, 264, 340, 24, IDC_CLIENT);
+        ES_AUTOHSCROLL | ES_UPPERCASE, 12, 342, 340, 24, IDC_CLIENT);
     st->h_tenant = od_mk(hwnd, L"COMBOBOX", NULL,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        360, 264, 150, 200, IDC_TENANT);
+        360, 342, 150, 200, IDC_TENANT);
     for (i = 0; i < 3; i++)
         SendMessageW(st->h_tenant, CB_ADDSTRING, 0, (LPARAM)g_tenants[i]);
     SendMessageW(st->h_tenant, CB_SETCURSEL,
                  (wcscmp(g_cfg.tenant, L"consumers") == 0) ? 1 :
                  (wcscmp(g_cfg.tenant, L"organizations") == 0) ? 2 : 0, 0);
     st->h_connect = od_mk(hwnd, L"BUTTON", L"Connect",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 296, 130, 28, IDC_CONNECT);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 374, 130, 28, IDC_CONNECT);
 
     /* --- Шаг 3: код устройства, URI входа, статус (скрыт до входа) --- */
     st->h_step3 = od_mk(hwnd, L"STATIC", L"3. Sign in to your Microsoft account",
-        WS_CHILD, 12, 242, 536, 20, 0);
+        WS_CHILD, 12, 320, 536, 20, 0);
     st->h_uri = od_mk(hwnd, L"STATIC", L"https://microsoft.com/devicelogin",
-        WS_CHILD | SS_NOTIFY, 12, 266, 536, 20, IDC_URILINK);
+        WS_CHILD | SS_NOTIFY, 12, 344, 536, 20, IDC_URILINK);
     st->h_openlogin = od_mk(hwnd, L"BUTTON", L"Open sign-in page",
-        WS_CHILD | WS_TABSTOP, 12, 290, 220, 26, IDC_OPENLOGIN);
+        WS_CHILD | WS_TABSTOP, 12, 368, 220, 26, IDC_OPENLOGIN);
     st->h_codelabel = od_mk(hwnd, L"STATIC", L"Device code:",
-        WS_CHILD, 12, 326, 536, 20, 0);
+        WS_CHILD, 12, 404, 536, 20, 0);
     st->h_code = od_mk(hwnd, L"STATIC", L"",
-        WS_CHILD | SS_CENTER, 12, 346, 536, 44, 0);
+        WS_CHILD | SS_CENTER, 12, 424, 536, 44, 0);
     st->h_status = od_mk(hwnd, L"STATIC", L"",
-        WS_CHILD | SS_EDITCONTROL, 12, 396, 536, 44, 0);
+        WS_CHILD | SS_EDITCONTROL, 12, 474, 536, 44, 0);
     st->h_cfg = od_mk(hwnd, L"STATIC", L"",
-        WS_CHILD, 12, 444, 536, 20, 0);
+        WS_CHILD, 12, 522, 536, 20, 0);
     st->h_retry = od_mk(hwnd, L"BUTTON", L"Retry",
-        WS_CHILD | WS_TABSTOP, 12, 472, 110, 28, IDC_RETRY);
+        WS_CHILD | WS_TABSTOP, 12, 550, 110, 28, IDC_RETRY);
     st->h_done = od_mk(hwnd, L"BUTTON", L"Done",
-        WS_CHILD | WS_TABSTOP, 12, 472, 110, 28, IDC_DONE);
+        WS_CHILD | WS_TABSTOP, 12, 550, 110, 28, IDC_DONE);
 
     /* --- Отмена — в обоих режимах --- */
     st->h_cancel = od_mk(hwnd, L"BUTTON", L"Cancel",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 450, 472, 98, 28, IDC_CANCEL);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 450, 550, 98, 28, IDC_CANCEL);
 
     /* Шрифты */
     od_set_ctrl_font(hwnd, st->h_step1, 0);
     od_set_ctrl_font(hwnd, st->h_portal, 0);
-    od_set_ctrl_font(hwnd, st->h_details, 0);
-    for (i = 0; i < 5; i++)
-        od_set_ctrl_font(hwnd, st->h_instr[i], 0);
+    od_set_ctrl_font(hwnd, st->h_instr[0], 0);
     od_set_ctrl_font(hwnd, st->h_step2, 0);
     od_set_ctrl_font(hwnd, st->h_client, 0);
     od_set_ctrl_font(hwnd, st->h_tenant, 0);
@@ -423,8 +424,8 @@ static void od_enter_step3(HWND hwnd, OD_SETUP_STATE* st)
 
     ShowWindow(st->h_step1, SW_HIDE);
     ShowWindow(st->h_portal, SW_HIDE);
-    ShowWindow(st->h_details, SW_HIDE);
-    for (i = 0; i < 5; i++)
+    ShowWindow(st->h_portal_alt, SW_HIDE);
+    for (i = 0; i < 1; i++)
         ShowWindow(st->h_instr[i], SW_HIDE);
     ShowWindow(st->h_step2, SW_HIDE);
     ShowWindow(st->h_client, SW_HIDE);
@@ -445,14 +446,6 @@ static void od_enter_step3(HWND hwnd, OD_SETUP_STATE* st)
 }
 
 /* Показать/скрыть инструкцию по чекбоксу. Поток окна. */
-static void od_toggle_details(OD_SETUP_STATE* st)
-{
-    BOOL show = (SendMessageW(st->h_details, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    int i;
-
-    for (i = 0; i < 5; i++)
-        ShowWindow(st->h_instr[i], show ? SW_SHOWNORMAL : SW_HIDE);
-}
 
 /* Применить код устройства/URI/срок: обновить static-и и запустить
  * обратный отсчёт. Поток окна. */
@@ -700,9 +693,6 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
             return 0;
         case IDC_OPENLOGIN:
             od_open_login_uri(hwnd, st);
-            return 0;
-        case IDC_DETAILS:
-            od_toggle_details(st);
             return 0;
         case IDC_CONNECT:
             od_on_connect(hwnd, st);
