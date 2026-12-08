@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include "od.h"          /* включает fsplugin.h и весь контракт graph/auth/util */
 
 /* ------------------------------------------------------------------ */
@@ -134,6 +135,19 @@ static BOOL od_wcs_contains(const WCHAR* hay, const WCHAR* needle)
     lstrcpynW(tmp, hay, 512);            /* всегда NUL-терминирует */
     CharLowerBuffW(tmp, (DWORD)lstrlenW(tmp));
     return wcsstr(tmp, needle) != NULL;
+}
+
+/* Видимое окно с причиной отказа (TC может молча проглотить ошибку листинга). */
+static void od_show_error_box(const WCHAR* fmt, ...)
+{
+    WCHAR msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(msg, 1024, fmt, ap);
+    va_end(ap);
+    msg[1023] = 0;
+    MessageBoxW(NULL, msg, L"OneDrive - Total Commander",
+                MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
 }
 
 /* OD_ITEM -> WIN32_FIND_DATAW */
@@ -278,15 +292,9 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
             lstrcpynW(reason, od_get_error(), 512);
             od_log(OD_LOG_ERROR, L"Мастер подключения не завершился: %ls", reason);
             /* TC может не показать ошибку листинга корня — гарантируем видимый итог. */
-            {
-                WCHAR msg[1024];
-                swprintf(msg, 1024, L"OneDrive is not set up.\n\n"
-                         L"To sign in, register a Microsoft application "
-                         L"(one time, about 5 minutes) and enter its Client ID in the wizard or in this file:\n%ls",
-                         g_cfg.ini_path);
-                MessageBoxW(NULL, msg, L"Total Commander - OneDrive",
-                            MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
-            }
+            od_show_error_box(L"OneDrive is not set up.\n\nTo sign in, register a Microsoft "
+                              L"application (one time, about 5 minutes) and enter its Client ID "
+                              L"in the wizard or in this file:\n%ls", g_cfg.ini_path);
             od_set_error(L"OneDrive is not set up (wizard cancelled: %ls). "
                          L"Client ID is set in %ls", reason, g_cfg.ini_path);
             SetLastError(ERROR_ACCESS_DENIED);
@@ -297,7 +305,15 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
     od_log(OD_LOG_INFO, L"FindFirst: '%ls' -> graph '%ls'", Path, gpath);
     list = od_graph_list(gpath);
     if (list == NULL) {
-        const WCHAR* err = od_get_error();
+        WCHAR reason[512];
+        lstrcpynW(reason, od_get_error(), 512);
+        od_log(OD_LOG_ERROR, L"FindFirst failed: %ls", reason);
+        /* TC не всегда показывает ошибку листинга корня плагина — показываем сами,
+         * кроме случая "папка не найдена" (TC обрабатывает его сам). */
+        if (gpath[0] == 0 && !od_wcs_contains(reason, L"404") &&
+            !od_wcs_contains(reason, L"not found") && reason[0])
+            od_show_error_box(L"OneDrive: %ls\n\n(LogLevel/Client ID: %ls)", reason, g_cfg.ini_path);
+        { const WCHAR* err = reason;
         /* 404 / "not found" => папка не существует; иначе путь/доступ */
         if (od_wcs_contains(err, L"404") ||
             od_wcs_contains(err, L"not found"))
@@ -308,6 +324,7 @@ HANDLE __stdcall FsFindFirstW(WCHAR* Path, WIN32_FIND_DATAW* FindData)
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         else
             SetLastError(ERROR_PATH_NOT_FOUND);
+        }
         return INVALID_HANDLE_VALUE;
     }
 

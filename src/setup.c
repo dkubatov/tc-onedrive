@@ -849,6 +849,8 @@ static DWORD WINAPI od_wnd_thread(LPVOID param)
     HWND hwnd;
 
     hwnd = od_create_wnd(NULL, TRUE);
+    od_log(OD_LOG_INFO, L"setup: code window thread: hwnd=0x%Ix err=%lu",
+           (UINT_PTR)hwnd, hwnd ? 0ul : (unsigned long)GetLastError());
     if (hwnd != NULL) {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
@@ -915,10 +917,10 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
         posted = PostMessageW(hwnd, WM_OD_CODE, 0, (LPARAM)m);
     LeaveCriticalSection(&st->cs);
 
-    if (posted) {
-        od_log(OD_LOG_DEBUG, L"setup: code sent to wizard window");
+    od_log(OD_LOG_INFO, L"setup: show_code: existing hwnd=0x%Ix posted=%d",
+           (UINT_PTR)hwnd, posted ? 1 : 0);
+    if (posted)
         return 1;
-    }
     free(m->code);
     free(m->uri);
     free(m);
