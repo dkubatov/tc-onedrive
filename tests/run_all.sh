@@ -42,6 +42,9 @@ bash tests/build_tests.sh >/dev/null 2>&1 || { echo "unit build failed"; fail=$(
 run "$PWD/build/test_unit.exe"
 
 step "harness (plugin API) x64 + x86"
+# Чистое состояние профиля: без сохранённых настроек/токенов тест не ждёт входа.
+rm -rf "$HOME/.wine/drive_c/users/"*/AppData/Roaming/TCOneDrive 2>/dev/null || true
+rm -rf /srv/work/tc_onedrive/wine/prefix/drive_c/users/*/AppData/Roaming/TCOneDrive 2>/dev/null || true
 T=$TC_ONEDRIVE_TOOLCHAIN; export LD_LIBRARY_PATH=/srv/work/tc_onedrive/toolchain/hostlibs/usr/lib/x86_64-linux-gnu
 "$T/usr/bin/x86_64-w64-mingw32-gcc" --sysroot="$T" -B"$T/usr/lib/gcc/x86_64-w64-mingw32/14-win32/" -O2 -w -Iinc -Isrc -o build/harness.exe tests/harness.c || fail=$((fail+1))
 "$T/usr/bin/i686-w64-mingw32-gcc" --sysroot="$T" -B"$T/usr/lib/gcc/i686-w64-mingw32/14-win32/" -O2 -w -Iinc -Isrc -o build/harness32.exe tests/harness.c || fail=$((fail+1))

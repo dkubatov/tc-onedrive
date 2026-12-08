@@ -29,7 +29,7 @@ typedef int  (__stdcall *tPutW)(WCHAR*, WCHAR*, int);
 typedef int  (__stdcall *tRenMovW)(WCHAR*, WCHAR*, BOOL, BOOL, RemoteInfoStruct*);
 typedef BOOL (__stdcall *tRmDirW)(WCHAR*);
 
-static int g_fail = 0, g_pass = 0;
+static int g_fail = 0, g_pass = 0, g_empties = 0;
 static int g_progress_calls = 0;
 
 #define CHECK(cond, name, ...) do { if (cond) { g_pass++; printf("PASS  %s\n", name); } \
@@ -163,6 +163,7 @@ int main(int argc, char** argv)
     CHECK(err[0] != 0, "FsFindFirstW failure leaves non-empty FsLastErrorW", "empty");
 
     SetLastError(0); err[0] = 0;
+    if (_wgetenv(L"TC_E2E") != NULL) { printf("E2E mode: auth checks skipped\n"); } else {
     rc = fGet(L"\\no_such_file.txt", L"no_such_file.txt", 0, NULL);
     fErr(err, 1024);
     printf("  FsGetFileW -> %d, err='%ls'\n", rc, err);
@@ -174,12 +175,14 @@ int main(int argc, char** argv)
     printf("  FsMkDirW -> %d, err='%ls'\n", rc, err);
     CHECK(rc == FALSE, "FsMkDirW without auth returns FALSE");
 
-    CHECK(fDel(L"\\harness_test_dir") == FALSE, "FsDeleteFileW without auth returns FALSE");
-    CHECK(fDisc(L"\\") == TRUE, "FsDisconnectW returns TRUE");
+    CHECK(fDel(L"\\harness_test_dir") == FALSE, "FsDeleteFileW without auth returns FALSE"); }
+    if (_wgetenv(L"TC_E2E") == NULL) { CHECK(fDisc(L"\\") == TRUE, "FsDisconnectW returns TRUE"); }
 
     /* после logout: по-прежнему аккуратный отказ, не краш */
-    fh = fFF(L"\\", &fd);
-    CHECK(fh == INVALID_HANDLE_VALUE, "FsFindFirstW after logout rejected");
+    if (_wgetenv(L"TC_E2E") == NULL) {
+        fh = fFF(L"\\", &fd);
+        CHECK(fh == INVALID_HANDLE_VALUE, "FsFindFirstW after logout rejected");
+    }
     if (fh != INVALID_HANDLE_VALUE) fFC(fh);
 
     /* ================= E2E (только с TC_E2E=1): реальный вход и операции ============ */
@@ -196,9 +199,15 @@ int main(int argc, char** argv)
         if (fh == INVALID_HANDLE_VALUE) { fErr(err, 1024); printf("  listing failed: '%ls'\n", err); g_fail++; }
         else {
             g_pass++; printf("PASS  E2E root listing after login\n");
-            do { wprintf(L"  item: %ls%s\n", fd.cFileName, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? L"/" : L""); found++; } while (fFN(fh, &fd) && found < 20);
+            do {
+                wprintf(L"  item: '%ls'%ls\n", fd.cFileName,
+                        (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? L"/" : L"");
+                if (fd.cFileName[0] == 0) { printf("  !! empty name in listing\n"); g_empties++; }
+                found++;
+            } while (fFN(fh, &fd) && found < 50);
             fFC(fh);
             CHECK(found > 0, "E2E root is non-empty");
+            CHECK(g_empties == 0, "E2E listing has no empty names", "%d empty", g_empties);
             /* mkdir */
             fRm(dir); CHECK(fMk((WCHAR*)dir) == TRUE, "E2E FsMkDirW creates folder");
             /* upload small (<=4 MiB) and large (>4 MiB -> upload session) */

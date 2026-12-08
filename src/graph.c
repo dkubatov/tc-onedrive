@@ -412,8 +412,12 @@ static BOOL od_graph_list_fetch_page(OD_LIST* list, const WCHAR* url)
             if (!cJSON_IsObject(el))
                 continue;
             od_fill_item(&it, el);
-            if (!it.name[0])
+            if (!it.name[0]) {
+                const cJSON* jn = cJSON_GetObjectItem(el, "name");
+                od_log(OD_LOG_DEBUG, L"list: item without name skipped (id=%ls, name=%.40hs)",
+                       it.id, (jn && cJSON_IsString(jn) && jn->valuestring) ? jn->valuestring : "(none)");
                 continue;
+            }
             if (!od_list_push(list, &it)) {
                 ok = FALSE;
                 break;

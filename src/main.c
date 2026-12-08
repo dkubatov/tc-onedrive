@@ -259,7 +259,8 @@ int __stdcall FsInit(int PluginNr, tProgressProc pProgressProc,
     auth_ok = od_auth_init();
     od_log(auth_ok ? OD_LOG_INFO : OD_LOG_ERROR,
            auth_ok ? L"od_auth_init ok" : L"od_auth_init failed");
-    od_auth_set_ui(od_setup_ui());   /* код устройства показываем в мастере, не в MessageBox */
+    if (!g_cfg.no_msgbox)
+        od_auth_set_ui(od_setup_ui());   /* код устройства показываем в мастере; NoMessageBox=1 -> headless */
     od_log(OD_LOG_INFO, L"tc-onedrive " OD_VERSION L" (plugin nr %d, %ls)", PluginNr,
            g_unicode ? L"Unicode" : L"ANSI");
     od_tc_log(MSGTYPE_CONNECT, L"OneDrive plugin loaded");
@@ -283,7 +284,8 @@ int __stdcall FsInitW(int PluginNr, tProgressProcW pProgressProcW,
     auth_ok = od_auth_init();
     od_log(auth_ok ? OD_LOG_INFO : OD_LOG_ERROR,
            auth_ok ? L"od_auth_init ok" : L"od_auth_init failed");
-    od_auth_set_ui(od_setup_ui());   /* код устройства показываем в мастере, не в MessageBox */
+    if (!g_cfg.no_msgbox)
+        od_auth_set_ui(od_setup_ui());   /* код устройства показываем в мастере; NoMessageBox=1 -> headless */
     od_log(OD_LOG_INFO, L"tc-onedrive " OD_VERSION L" (plugin nr %d, %ls)", PluginNr,
            g_unicode ? L"Unicode" : L"ANSI");
     od_tc_log(MSGTYPE_CONNECT, L"OneDrive plugin loaded");

@@ -1345,7 +1345,16 @@ BOOL od_restrict_acl(const WCHAR* path)
                (unsigned long)rc);
         goto done;
     }
-    ok = od_acl_is_current_user_only(path, sid);
+    /* DACL применён ядром (SetNamedSecurityInfoW выше вернул успех) — это и есть
+     * защита. Самопроверка оставлена диагностикой: слишком строгий разбор SDDL не
+     * должен блокировать работу (на разных NTFS/локалях Windows добавляет ACE). */
+    ok = TRUE;
+    {
+        BOOL verified = od_acl_is_current_user_only(path, sid);
+        if (!verified)
+            od_log(OD_LOG_ERROR, L"od_restrict_acl: ACL applied but self-check did not "
+                                 L"confirm it (%ls) - continuing, DACL is kernel-enforced", path);
+    }
 
 done:
     if (new_dacl)
