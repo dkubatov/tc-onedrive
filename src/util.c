@@ -774,6 +774,24 @@ static void od_query_str(HINTERNET hreq, DWORD which, WCHAR* out, DWORD bytes)
     out[bytes / sizeof(WCHAR) - 1] = 0;
 }
 
+/* Content-Length строкой -> ULONGLONG (0 при отсутствии/мусоре). */
+static ULONGLONG od_parse_u64_str(const WCHAR* s)
+{
+    ULONGLONG v = 0;
+    int digits = 0;
+    if (s == NULL)
+        return 0;
+    while (*s == L' ' || *s == L'\t') s++;
+    while (*s >= L'0' && *s <= L'9') {
+        if (v > (0xFFFFFFFFFFFFFFFFULL - 9) / 10)
+            return 0;
+        v = v * 10 + (ULONGLONG)(*s - L'0');
+        digits++;
+        s++;
+    }
+    return (digits > 0) ? v : 0;
+}
+
 static void od_query_resp_headers(HINTERNET hreq, OD_HTTP_RESPONSE* resp)
 {
     od_query_str(hreq, WINHTTP_QUERY_LOCATION, resp->location,
@@ -782,6 +800,12 @@ static void od_query_resp_headers(HINTERNET hreq, OD_HTTP_RESPONSE* resp)
                  (DWORD)sizeof(resp->content_range));
     od_query_str(hreq, WINHTTP_QUERY_RETRY_AFTER, resp->retry_after,
                  (DWORD)sizeof(resp->retry_after));
+    {
+        WCHAR cl[64];
+        cl[0] = 0;
+        od_query_str(hreq, WINHTTP_QUERY_CONTENT_LENGTH, cl, (DWORD)sizeof(cl));
+        resp->content_length = od_parse_u64_str(cl);
+    }
 }
 
 /* Пауза повтора: Retry-After (только число, <= 30 с) иначе 2 с * попытку. */

@@ -135,6 +135,7 @@ typedef struct {
     WCHAR  location[OD_URL_MAX];/* заголовок Location (для 302 download)          */
     WCHAR  content_range[128];  /* ответный Content-Range (для resume)            */
     WCHAR  retry_after[32];     /* заголовок Retry-After                          */
+    ULONGLONG content_length;   /* Content-Length ответа (0 = неизвестен)         */
 } OD_HTTP_RESPONSE;
 
 typedef struct {

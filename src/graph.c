@@ -601,10 +601,18 @@ static int od_dl_sink(void* vctx, const char* data, DWORD len)
     if (c->abort || c->werr)
         return 0;
 
-    /* total узнаём из Content-Range ответа (заполняется до тела). */
-    if (!c->total_set && c->resp != NULL && c->resp->content_range[0]) {
-        c->total = od_parse_cr_total(c->resp->content_range);
+    /* total: из Content-Range (206/resume) либо из Content-Length (200).
+     * Без размера percent всегда 0, и TC может принять это за отсутствие
+     * прогресса и прервать передачу. */
+    if (!c->total_set && c->resp != NULL) {
+        if (c->resp->content_range[0]) {
+            c->total = od_parse_cr_total(c->resp->content_range);
+        }
+        if (c->total == 0 && c->resp->content_length > 0)
+            c->total = c->resp->content_length + c->offset;
         c->total_set = TRUE;
+        od_log(OD_LOG_DEBUG, L"download: total=%I64u (offset=%I64u)",
+               (unsigned long long)c->total, (unsigned long long)c->offset);
     }
 
     if (!WriteFile(c->hfile, data, len, &written, NULL) || written != len) {
@@ -630,7 +638,10 @@ static int od_dl_sink(void* vctx, const char* data, DWORD len)
         od_log(OD_LOG_INFO, L"download: progress %d%% (%I64u of %I64u) -> %d",
                percent, (unsigned long long)(c->offset + c->written),
                (unsigned long long)c->total, r);
-        if (r == 0) {
+        if (r == 0 && c->total == 0) {
+            /* Размер неизвестен: TC мог ответить 0 из-за «0%», не считаем отменой. */
+            od_log(OD_LOG_INFO, L"download: progress returned 0 with unknown total - ignored");
+        } else if (r == 0) {
             if (c->zero_progress >= 1) {
                 c->abort = 1;
                 return 0;
