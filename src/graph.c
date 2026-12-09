@@ -588,6 +588,7 @@ typedef struct {
     tProgressProcW    progress;
     int               plugin_nr;
     ULONGLONG         last_bytes;      /* байт на момент последнего progress */
+    int               zero_progress;   /* подряд нулевых ответов ProgressProc */
     int               abort;           /* пользователь прервал */
     int               werr;            /* ошибка WriteFile */
 } OD_DL_CTX;
@@ -613,17 +614,30 @@ static int od_dl_sink(void* vctx, const char* data, DWORD len)
     }
     c->written += (ULONGLONG)len;
 
-    /* progress не чаще 1 раза на 256 KiB; percent=0 если total неизвестен. */
+    /* progress не чаще 1 раза на 256 KiB; percent=0 если total неизвестен.
+     * TC возвращает 0 не только при отмене (наблюдалось на первом вызове в
+     * фоновом режиме), поэтому отмена принимается только при ДВУХ нулях подряд:
+     * настоящая отмена подтвердится на следующей проверке через 256 KiB. */
     if (c->progress != NULL && (c->written - c->last_bytes) >= (ULONGLONG)256 * 1024) {
         int percent = 0;
+        int r;
         if (c->total > 0) {
             ULONGLONG p = ((c->offset + c->written) * 100) / c->total;
             percent = (p > 100) ? 100 : (int)p;
         }
         c->last_bytes = c->written;
-        if (c->progress(c->plugin_nr, c->remote, (WCHAR*)c->local, percent) == 0) {
-            c->abort = 1;
-            return 0;
+        r = c->progress(c->plugin_nr, c->remote, (WCHAR*)c->local, percent);
+        od_log(OD_LOG_INFO, L"download: progress %d%% (%I64u of %I64u) -> %d",
+               percent, (unsigned long long)(c->offset + c->written),
+               (unsigned long long)c->total, r);
+        if (r == 0) {
+            if (c->zero_progress >= 1) {
+                c->abort = 1;
+                return 0;
+            }
+            c->zero_progress++;
+        } else {
+            c->zero_progress = 0;
         }
     }
     return 1;
