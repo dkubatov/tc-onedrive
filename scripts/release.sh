@@ -2,7 +2,7 @@
 # Единый порядок выпуска: гейт -> коммит -> тег -> СБОРКА ИЗ ЧИСТОГО ДЕРЕВА -> архив -> релиз.
 # Использование: scripts/release.sh v0.5.9
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 V="${1:?usage: scripts/release.sh vX.Y.Z}"
 export TC_ONEDRIVE_TOOLCHAIN="${TC_ONEDRIVE_TOOLCHAIN:-/srv/work/tc_onedrive/toolchain/root}"
 
