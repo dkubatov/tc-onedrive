@@ -145,7 +145,7 @@ typedef struct {
     HWND h_step1, h_portal, h_portal_alt, h_instr[1];
     HWND h_step2, h_client, h_tenant, h_connect;
     HWND h_step3, h_uri, h_openlogin, h_codelabel, h_code;
-    HWND h_mirror_label, h_mirror, h_settings;
+    HWND h_mirror_label, h_mirror, h_settings, h_ver;
     HWND h_status, h_cfg, h_retry, h_done, h_cancel;
     WCHAR mirror_old[MAX_PATH];   /* зеркало на момент открытия окна */
 } OD_SETUP_STATE;
@@ -433,6 +433,9 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     /* --- Отмена — в обоих режимах --- */
     st->h_cancel = od_mk(hwnd, L"BUTTON", L"Cancel",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 450, 550, 98, 28, IDC_CANCEL);
+    /* Версия сборки (из git describe) — рядом с Cancel, мелким шрифтом. */
+    st->h_ver = od_mk(hwnd, L"STATIC", OD_VERSION,
+        WS_CHILD | WS_VISIBLE | SS_RIGHT, 330, 556, 112, 16, 0);
 
     /* Шрифты */
     od_set_ctrl_font(hwnd, st->h_step1, 0);
@@ -455,6 +458,7 @@ static void od_create_controls(HWND hwnd, OD_SETUP_STATE* st)
     od_set_ctrl_font(hwnd, st->h_retry, 0);
     od_set_ctrl_font(hwnd, st->h_done, 0);
     od_set_ctrl_font(hwnd, st->h_cancel, 0);
+    od_set_ctrl_font(hwnd, st->h_ver, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -807,12 +811,16 @@ static HWND od_create_wnd(HWND parent, int mode_b)
     st->mode_b = mode_b;          /* читается в WM_CREATE */
     LeaveCriticalSection(&st->cs);
 
-    hwnd = CreateWindowExW(ex, (LPCWSTR)MAKEINTATOM(g_cls),
-                           L"OneDrive - Total Commander",
-                           style, CW_USEDEFAULT, CW_USEDEFAULT,
-                           r.right - r.left, r.bottom - r.top,
-                           parent, NULL, GetModuleHandleW(NULL),
-                           (LPVOID)st);
+    {
+        WCHAR title[256];
+        _snwprintf(title, 255, L"OneDrive %ls - Total Commander", OD_VERSION);
+        title[255] = 0;
+        hwnd = CreateWindowExW(ex, (LPCWSTR)MAKEINTATOM(g_cls), title,
+                               style, CW_USEDEFAULT, CW_USEDEFAULT,
+                               r.right - r.left, r.bottom - r.top,
+                               parent, NULL, GetModuleHandleW(NULL),
+                               (LPVOID)st);
+    }
     if (hwnd == NULL) {
         od_set_error(L"setup: CreateWindowExW: %lu",
                      (unsigned long)GetLastError());
