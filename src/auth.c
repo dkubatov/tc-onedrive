@@ -717,6 +717,10 @@ static BOOL save_tokens_locked(void)
         }
         FlushFileBuffers(h);
         CloseHandle(h);
+        od_log(OD_LOG_INFO, L"tokens.dat saved: %lu bytes, access=%ls refresh=%ls",
+               (unsigned long)(bytes - 1),
+               (g_access != NULL) ? L"yes" : L"no",
+               (g_refresh != NULL) ? L"yes" : L"no");
         SecureZeroMemory(utf8, (size_t)bytes);
         free(utf8);
     }
@@ -1410,6 +1414,10 @@ static BOOL load_tokens_locked(void)
     g_refresh = refresh;
     free(g_access);
     g_access = access;
+    od_log(OD_LOG_INFO, L"tokens.dat loaded: access=%ls refresh=%ls expires_at=%ls",
+           (g_access != NULL) ? L"yes" : L"no",
+           (g_refresh != NULL) ? L"yes" : L"no",
+           (g_expires_at != 0) ? L"set" : L"none");
 
     { WCHAR* t = tokens_read_all(NULL); WCHAR* v = t ? tokens_lookup(t, OD_TOK_SCOPE) : NULL;
       lstrcpynW(buf, v ? v : L"", 4096); free(v); if (t) { SecureZeroMemory(t, (wcslen(t)+1)*sizeof(WCHAR)); free(t); } }
