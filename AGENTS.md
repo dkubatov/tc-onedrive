@@ -49,6 +49,14 @@ vendored cJSON. Сборка: mingw-w64 кросс-компиляция (Linux) 
 - 404 → `FS_FILE_NOTFOUND`; 409 → `FS_FILE_EXISTS` (для rename с fail);
   прочее → `FS_FILE_WRITEERROR` / `FS_FILE_READERROR`.
 
+## Релизы (жёсткое правило)
+
+Публиковать GitHub Releases и повышать версию до стабильной можно ТОЛЬКО с явного
+разрешения владельца проекта. По умолчанию — предрелиз `vX.Y.Z-rcN`
+(`gh release create ... --prerelease`), тег на конкретном коммите. Несколько rc
+подряд допустимо; «Latest» не занимать без согласия. Удаление/переименование
+релизов — тоже только по просьбе.
+
 ## Сборка и приёмка
 
 - Сборка: `skills/onedrive-wfx-build/SKILL.md`.
