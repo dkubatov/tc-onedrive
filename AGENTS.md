@@ -3,7 +3,8 @@
 Плагин Total Commander (WFX, файловая система) для OneDrive через Microsoft
 Graph API v1.0. Язык: чистый C, Win32 API, без внешних зависимостей кроме
 vendored cJSON. Сборка: mingw-w64 кросс-компиляция (Linux) или MinGW/MSVC
-(Windows), цели x86_64 и i686 → `onedrive-x64.wfx` / `onedrive-x86.wfx`.
+(Windows), цели i686 и x86_64 → `onedrive.wfx` и `onedrive.wfx64` (TC определяет разрядность
+по расширению, WFX SDK 64_bit_support).
 
 ## Архитектура
 
@@ -13,7 +14,8 @@ vendored cJSON. Сборка: mingw-w64 кросс-компиляция (Linux) 
 - `src/auth.c` — OAuth 2.0 Device Code Flow (RFC 8628) на
   `login.microsoftonline.com/{Tenant}/oauth2/v2.0`. Scopes:
   `offline_access Files.ReadWrite.All User.Read`. Токены в
-  `%APPDATA%\TCOneDrive\tokens.dat` (ACL только текущий пользователь).
+  `%APPDATA%\TCOneDrive\tokens.dat` (DPAPI + защищённый DACL; собственный
+  текстовый формат `key=DPAPI-hex`, не INI).
   Auto-refresh при 401 или истечении; при ошибке refresh — повторный device code.
 - `src/graph.c` — WinHTTP-клиент Graph. Листинг:
   `GET /v1.0/drives/{id}/root:/path:/children?$top=200` с пейджингом по
@@ -67,5 +69,17 @@ vendored cJSON. Сборка: mingw-w64 кросс-компиляция (Linux) 
 
 ## Конфиг
 
-`%APPDATA%\TCOneDrive\config.ini`: `ClientId` (встроенный публичный, заменяемый),
-`Tenant=common`, `DriveId` (пусто = default drive), `ChunkSize=5242880`.
+`%APPDATA%\TCOneDrive\config.ini` (секция `[onedrive]`): `ClientId` (вшит общий
+публичный, заменяемый), `Tenant` (common/consumers/organizations; авто-переключение
+по подсказке Microsoft), `DriveId`, `ChunkSize`, `LogLevel` (1 по умолчанию, 2 —
+вкл. INFO), `NoMessageBox` (headless), `MirrorDir` (локальное зеркало скачанных
+файлов, пусто = выкл).
+
+## Тесты
+
+`tests/run_all.sh` — обязательный гейт перед любой сборкой для пользователя:
+0 предупреждений, экспорты == `src/onedrive.def` (30), lint запрета
+`lstrcat/wcscat/strcpy`, юнит-тесты (`tests/test_unit.c`), harness (`tests/harness.c`).
+E2E (`TC_E2E=1`) гоняется на реальном OneDrive: папка, upload 12 КБ и 600 КБ
+(upload session), download со сверкой, rename, удаление, `tokens.dat`, повторный
+вход без кода.
