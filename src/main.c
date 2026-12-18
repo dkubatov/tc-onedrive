@@ -170,31 +170,345 @@ static void od_show_error_box(const WCHAR* fmt, ...)
                 MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
 }
 
+#define OD_MIRROR_PATH_CAP  (MAX_PATH + 512)
+#define OD_MIRROR_COPY_SIZE (64u * 1024u)
+
+/* GetFinalPathNameByHandleW returns a normalized \\?\ path.  Comparing those
+ * names at a component boundary catches an unexpected resolution outside the
+ * root; rejecting every reparse component below makes that boundary stable. */
+static BOOL od_mirror_path_is_under(const WCHAR* root, const WCHAR* path)
+{
+    size_t n;
+
+    if (root == NULL || path == NULL)
+        return FALSE;
+    n = wcslen(root);
+    if (n == 0 || _wcsnicmp(root, path, n) != 0)
+        return FALSE;
+    if (root[n - 1] == L'\\')
+        return TRUE;
+    return path[n] == L'\0' || path[n] == L'\\';
+}
+
+static BOOL od_mirror_final_path(HANDLE h, WCHAR* out, DWORD cap)
+{
+    DWORD n = GetFinalPathNameByHandleW(h, out, cap,
+                                        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    return n != 0 && n < cap;
+}
+
+static BOOL od_mirror_is_volume_root(const WCHAR* path, size_t len)
+{
+    if (len == 3 && path[1] == L':' && path[2] == L'\\')
+        return TRUE;
+    if (len == 7 && path[0] == L'\\' && path[1] == L'\\' &&
+        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\' &&
+        path[5] == L':' && path[6] == L'\\')
+        return TRUE;
+    return len > 12 && _wcsnicmp(path, L"\\\\?\\Volume{", 11) == 0 &&
+           path[len - 2] == L'}' && path[len - 1] == L'\\';
+}
+
+/* Open the named directory itself, never its reparse target.  Omitting write
+ * and delete sharing keeps an accepted component from becoming a reparse point
+ * or being replaced while a descendant is opened. */
+static HANDLE od_mirror_open_dir(const WCHAR* path, const WCHAR* canonical_root)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    WCHAR final_path[OD_MIRROR_PATH_CAP];
+    HANDLE h;
+    DWORD err;
+
+    h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            od_log(OD_LOG_ERROR, L"mirror: cannot open directory %lu: %ls",
+                   (unsigned long)err, path);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (!CreateDirectoryW(path, NULL)) {
+            err = GetLastError();
+            if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) {
+                od_log(OD_LOG_ERROR, L"mirror: cannot create directory %lu: %ls",
+                       (unsigned long)err, path);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+        /* Reopen even a directory just created by us: another process may have
+         * won the create or replaced it before this handle was acquired. */
+        h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            od_log(OD_LOG_ERROR, L"mirror: cannot verify directory %lu: %ls",
+                   (unsigned long)err, path);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+
+    if (!GetFileInformationByHandle(h, &info)) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot inspect directory %lu: %ls",
+               (unsigned long)err, path);
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        od_log(OD_LOG_ERROR, L"mirror: unsafe directory component rejected: %ls", path);
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!od_mirror_final_path(h, final_path, OD_MIRROR_PATH_CAP) ||
+        !od_mirror_path_is_under(canonical_root, final_path)) {
+        od_log(OD_LOG_ERROR, L"mirror: directory escaped configured root: %ls", path);
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+static BOOL od_mirror_same_file(const BY_HANDLE_FILE_INFORMATION* a,
+                                const BY_HANDLE_FILE_INFORMATION* b)
+{
+    return a->dwVolumeSerialNumber == b->dwVolumeSerialNumber &&
+           a->nFileIndexHigh == b->nFileIndexHigh &&
+           a->nFileIndexLow == b->nFileIndexLow;
+}
+
+/* Copy through an already validated destination handle.  CREATE_NEW closes the
+ * final-component race: if an attacker plants a link first, creation fails; an
+ * existing object is opened with OPEN_REPARSE_POINT and inspected before it is
+ * truncated. */
+static BOOL od_mirror_copy_file(const WCHAR* local_path, const WCHAR* dst,
+                                const WCHAR* canonical_root)
+{
+    BY_HANDLE_FILE_INFORMATION src_info, dst_info;
+    FILETIME creation_time, access_time, write_time;
+    HANDLE src = INVALID_HANDLE_VALUE;
+    HANDLE out = INVALID_HANDLE_VALUE;
+    WCHAR final_path[OD_MIRROR_PATH_CAP];
+    BYTE* buf = NULL;
+    LARGE_INTEGER zero;
+    DWORD got, put, off, err;
+    BOOL have_times = FALSE;
+    BOOL ok = FALSE;
+
+    src = CreateFileW(local_path, GENERIC_READ | FILE_READ_ATTRIBUTES,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (src == INVALID_HANDLE_VALUE) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot open source %lu: %ls",
+               (unsigned long)err, local_path);
+        goto done;
+    }
+    if (!GetFileInformationByHandle(src, &src_info)) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot inspect source %lu: %ls",
+               (unsigned long)err, local_path);
+        goto done;
+    }
+    have_times = GetFileTime(src, &creation_time, &access_time, &write_time);
+
+    buf = (BYTE*)malloc(OD_MIRROR_COPY_SIZE);
+    if (buf == NULL) {
+        od_log(OD_LOG_ERROR, L"mirror: out of memory copying %ls", dst);
+        goto done;
+    }
+
+    out = CreateFileW(dst, GENERIC_WRITE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                      FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (out == INVALID_HANDLE_VALUE) {
+        err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND) {
+            od_log(OD_LOG_ERROR, L"mirror: cannot open destination %lu: %ls",
+                   (unsigned long)err, dst);
+            goto done;
+        }
+        out = CreateFileW(dst,
+                          GENERIC_WRITE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                          FILE_SHARE_READ, NULL, CREATE_NEW,
+                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+                          NULL);
+        if (out == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            od_log(OD_LOG_ERROR, L"mirror: cannot create destination %lu: %ls",
+                   (unsigned long)err, dst);
+            goto done;
+        }
+    }
+
+    if (!GetFileInformationByHandle(out, &dst_info)) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot inspect destination %lu: %ls",
+               (unsigned long)err, dst);
+        goto done;
+    }
+    if ((dst_info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                                      FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        od_log(OD_LOG_ERROR, L"mirror: unsafe destination rejected: %ls", dst);
+        goto done;
+    }
+    if (dst_info.nNumberOfLinks > 1) {
+        od_log(OD_LOG_ERROR, L"mirror: hard-linked destination rejected: %ls", dst);
+        goto done;
+    }
+    if (!od_mirror_final_path(out, final_path, OD_MIRROR_PATH_CAP) ||
+        !od_mirror_path_is_under(canonical_root, final_path)) {
+        od_log(OD_LOG_ERROR, L"mirror: destination escaped configured root: %ls", dst);
+        goto done;
+    }
+    if (od_mirror_same_file(&src_info, &dst_info)) {
+        od_log(OD_LOG_ERROR, L"mirror: source and destination are the same file: %ls", dst);
+        goto done;
+    }
+
+    zero.QuadPart = 0;
+    if (!SetFilePointerEx(out, zero, NULL, FILE_BEGIN) || !SetEndOfFile(out)) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot truncate destination %lu: %ls",
+               (unsigned long)err, dst);
+        goto done;
+    }
+
+    for (;;) {
+        if (!ReadFile(src, buf, OD_MIRROR_COPY_SIZE, &got, NULL)) {
+            err = GetLastError();
+            od_log(OD_LOG_ERROR, L"mirror: source read failed %lu: %ls",
+                   (unsigned long)err, local_path);
+            goto done;
+        }
+        if (got == 0)
+            break;
+        off = 0;
+        while (off < got) {
+            if (!WriteFile(out, buf + off, got - off, &put, NULL) || put == 0) {
+                err = GetLastError();
+                od_log(OD_LOG_ERROR, L"mirror: destination write failed %lu: %ls",
+                       (unsigned long)err, dst);
+                goto done;
+            }
+            off += put;
+        }
+    }
+    if (have_times && !SetFileTime(out, &creation_time, &access_time, &write_time)) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot preserve file times %lu: %ls",
+               (unsigned long)err, dst);
+        goto done;
+    }
+    ok = TRUE;
+
+done:
+    if (out != INVALID_HANDLE_VALUE)
+        CloseHandle(out);
+    if (src != INVALID_HANDLE_VALUE)
+        CloseHandle(src);
+    free(buf);
+    return ok;
+}
+
 /* Зеркало: копировать скачанный файл в MirrorDir с относительным путём gpath
  * (создавая подкаталоги). Ошибки только в лог — операция скачивания уже удалась. */
 static void od_mirror_copy(const WCHAR* gpath, const WCHAR* local_path)
 {
-    WCHAR dst[MAX_PATH + 512];
+    BY_HANDLE_FILE_INFORMATION root_info;
+    WCHAR configured_root[MAX_PATH];
+    WCHAR root[OD_MIRROR_PATH_CAP];
+    WCHAR canonical_root[OD_MIRROR_PATH_CAP];
+    WCHAR dst[OD_MIRROR_PATH_CAP];
+    HANDLE* held_dirs = NULL;
+    HANDLE h;
+    WCHAR* relative;
     WCHAR* p;
-    if (g_cfg.mirror_dir[0] == 0 || gpath[0] == 0)
+    size_t root_len, path_len, held_count = 0;
+    DWORD n, err;
+    BOOL copied = FALSE;
+
+    if (gpath == NULL || local_path == NULL || gpath[0] == 0)
         return;
-    swprintf(dst, (int)(sizeof(dst) / sizeof(dst[0])), L"%ls\\%ls", g_cfg.mirror_dir, gpath);
-    for (p = dst; *p; p++)
+    lstrcpynW(configured_root, g_cfg.mirror_dir, MAX_PATH);
+    if (configured_root[0] == 0)
+        return;
+
+    n = GetFullPathNameW(configured_root, OD_MIRROR_PATH_CAP, root, NULL);
+    if (n == 0 || n >= OD_MIRROR_PATH_CAP) {
+        od_log(OD_LOG_ERROR, L"mirror: invalid configured root: %ls", configured_root);
+        return;
+    }
+    for (p = root; *p; p++)
         if (*p == L'/')
             *p = L'\\';
-    if (wcslen(dst) >= (sizeof(dst) / sizeof(dst[0])) - 1)
+    root_len = wcslen(root);
+    while (root_len > 3 && root[root_len - 1] == L'\\' &&
+           !od_mirror_is_volume_root(root, root_len))
+        root[--root_len] = L'\0';
+
+    path_len = wcslen(gpath);
+    if (root_len + path_len + 2 > OD_MIRROR_PATH_CAP) {
+        od_log(OD_LOG_ERROR, L"mirror: destination path is too long");
         return;
-    for (p = dst + wcslen(g_cfg.mirror_dir) + 1; *p; p++) {
-        if (*p == L'\\') {
-            *p = 0;
-            CreateDirectoryW(dst, NULL);      /* уже существует — не ошибка */
-            *p = L'\\';
-        }
     }
-    if (CopyFileW(local_path, dst, FALSE))
+    memcpy(dst, root, root_len * sizeof(WCHAR));
+    if (root_len == 0 || dst[root_len - 1] != L'\\')
+        dst[root_len++] = L'\\';
+    relative = dst + root_len;
+    for (n = 0; n < path_len; n++)
+        relative[n] = (gpath[n] == L'/') ? L'\\' : gpath[n];
+    relative[path_len] = L'\0';
+
+    held_dirs = (HANDLE*)malloc((path_len + 1) * sizeof(HANDLE));
+    if (held_dirs == NULL) {
+        od_log(OD_LOG_ERROR, L"mirror: out of memory validating %ls", dst);
+        return;
+    }
+
+    h = CreateFileW(root, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = GetLastError();
+        od_log(OD_LOG_ERROR, L"mirror: cannot open configured root %lu: %ls",
+               (unsigned long)err, root);
+        goto done;
+    }
+    held_dirs[held_count++] = h;
+    if (!GetFileInformationByHandle(h, &root_info) ||
+        (root_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (root_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !od_mirror_final_path(h, canonical_root, OD_MIRROR_PATH_CAP)) {
+        od_log(OD_LOG_ERROR, L"mirror: unsafe configured root rejected: %ls", root);
+        goto done;
+    }
+
+    for (p = relative; *p; p++) {
+        if (*p != L'\\' || p == relative || p[-1] == L'\\')
+            continue;
+        *p = L'\0';
+        h = od_mirror_open_dir(dst, canonical_root);
+        *p = L'\\';
+        if (h == INVALID_HANDLE_VALUE)
+            goto done;
+        held_dirs[held_count++] = h;
+    }
+
+    copied = od_mirror_copy_file(local_path, dst, canonical_root);
+
+done:
+    while (held_count > 0)
+        CloseHandle(held_dirs[--held_count]);
+    free(held_dirs);
+    if (copied)
         od_log(OD_LOG_DEBUG, L"mirror: %ls -> %ls", local_path, dst);
-    else
-        od_log(OD_LOG_ERROR, L"mirror: CopyFileW failed %lu: %ls", (unsigned long)GetLastError(), dst);
 }
 
 /* OD_ITEM -> WIN32_FIND_DATAW */
