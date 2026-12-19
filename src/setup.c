@@ -664,7 +664,7 @@ static DWORD WINAPI od_login_worker(LPVOID param)
         if (!PostMessageW(hwnd, WM_OD_RESULT, (WPARAM)ok, (LPARAM)err))
             free(err);
     }
-    SetEvent(st->ev_worker_done);
+    SetEvent(g_st.ev_worker_done);
     return 0;
 }
 
