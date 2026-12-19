@@ -135,6 +135,7 @@ typedef struct {
 
     int    phase;          /* только поток окна                          */
     BOOL   cancel_req;     /* пользователь отменил текущую попытку       */
+    UINT   attempt;        /* идентификатор попытки входа (окно/worker)   */
     BOOL   worker_active;  /* worker запущен (поток окна)                */
     BOOL   result;         /* результат od_setup_run                     */
     int    secs_left;      /* обратный отсчёт кода (поток окна)          */
@@ -645,25 +646,24 @@ static void od_open_login_uri(HWND hwnd, OD_SETUP_STATE* st)
 /* ------------------------------------------------------------------ */
 static DWORD WINAPI od_login_worker(LPVOID param)
 {
-    OD_SETUP_STATE* st = &g_st;
-    HWND hwnd;
+    HWND hwnd = (HWND)param;
     int ok;
 
-    (void)param;
     ok = od_auth_login();
 
     /* od_get_error() потоково-локален: рабочий поток обязан передать текст окну. */
     if (!ok)
         od_log(OD_LOG_ERROR, L"setup: sign-in failed: %ls", od_get_error());
 
-    EnterCriticalSection(&st->cs);
-    hwnd = st->hwnd;
-    if (hwnd != NULL) {
+    /* Постим ТОЛЬКО в окно своей попытки (параметр потока), а не в st->hwnd:
+     * пока шёл вход, мастер могли закрыть и открыть заново — чужое окно не должно
+     * получить наш результат. */
+    hwnd = (HWND)param;
+    if (hwnd != NULL && IsWindow(hwnd)) {
         WCHAR* err = ok ? NULL : od_dup_w(od_get_error());
         if (!PostMessageW(hwnd, WM_OD_RESULT, (WPARAM)ok, (LPARAM)err))
             free(err);
     }
-    LeaveCriticalSection(&st->cs);
     SetEvent(st->ev_worker_done);
     return 0;
 }
@@ -840,6 +840,19 @@ static LRESULT CALLBACK od_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam,
                                     LPARAM lParam)
 {
     OD_SETUP_STATE* st = (OD_SETUP_STATE*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    /* Сообщения от старых worker'ов не должны попадать в новое окно: если это
+     * окно уже не активное (st->hwnd != hwnd), служебные сообщения игнорируем.
+     * Массив_od код/результат содержат malloc-строки — освобождаем и уходим. */
+    if (st != NULL && (msg == WM_OD_CODE || msg == WM_OD_RESULT) && st->hwnd != hwnd) {
+        if (msg == WM_OD_CODE) {
+            OD_CODE_MSG* m = (OD_CODE_MSG*)lParam;
+            if (m != NULL) { free(m->code); free(m->uri); free(m); }
+        } else {
+            free((WCHAR*)lParam);
+        }
+        return 0;
+    }
 
     switch (msg) {
     case WM_CREATE: {
@@ -1064,14 +1077,13 @@ static int od_ui_show_code(void* ctx, const WCHAR* user_code,
 
     od_setup_ensure();
 
-    /* Пользователь уже отменил текущую попытку (мастер закрыт) — не
-     * создаём новое окно; od_auth_login прервётся по cancel_req. */
-    if (st->cancel_req)
-        return 0;
-
-    /* Начало новой попытки: снять отложенную отмену прошлой. */
+    /* Отмена относится к КОНКРЕТНОЙ попытке. Новая попытка (в т.ч. фоновый вход
+     * после закрытого мастером) начинается с чистого состояния: иначе один Cancel
+     * навсегда блокировал бы все последующие входы. */
+    st->cancel_req = FALSE;
     if (st->ev_cancel != NULL)
         ResetEvent(st->ev_cancel);
+    st->attempt++;
 
     /* Окно уже есть (режим A или retry режима B): только обновить его. */
     m = (OD_CODE_MSG*)malloc(sizeof(*m));
@@ -1245,8 +1257,10 @@ int od_setup_run(HWND parent)
     hwnd = od_create_wnd(parent, FALSE);
     od_log(OD_LOG_INFO, L"setup: wizard window: hwnd=0x%Ix, thread=%lu",
            (UINT_PTR)hwnd, (unsigned long)GetCurrentThreadId());
-    if (hwnd == NULL)
-        return 0;           /* od_set_error уже заполнена */
+    if (hwnd == NULL) {     /* od_set_error уже заполнена */
+        g_settings_only = FALSE;
+        return 0;
+    }
 
     if (parent != NULL && IsWindow(parent)) {
         parent_enabled = IsWindowEnabled(parent);

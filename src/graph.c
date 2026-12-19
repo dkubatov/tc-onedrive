@@ -87,6 +87,24 @@ static WCHAR* od_remote_name_alloc(const WCHAR* gpath)
 }
 
 /* "bytes 0-99/12345" -> 12345 (0 = неизвестно). */
+/* "bytes <start>-<end>/<total>": начальное смещение (0 при отсутствии). */
+#define OD_UPLOAD_CHUNK_UNIT (320ULL * 1024ULL)   /* Graph: fragment multiple */
+
+static ULONGLONG od_parse_cr_start(const WCHAR* cr)
+{
+    const WCHAR* p;
+    ULONGLONG v = 0;
+    if (cr == NULL)
+        return 0;
+    p = wcsstr(cr, L"bytes=");
+    if (p == NULL)
+        return 0;
+    p += 6;
+    while (*p == L' ') p++;
+    while (*p >= L'0' && *p <= L'9') { v = v * 10 + (ULONGLONG)(*p - L'0'); p++; }
+    return v;
+}
+
 static ULONGLONG od_parse_cr_total(const WCHAR* cr)
 {
     const WCHAR* p;
@@ -582,6 +600,8 @@ typedef struct {
     ULONGLONG         written;
     ULONGLONG         total;           /* 0 = неизвестен */
     BOOL              total_set;
+    BOOL              range_checked;   /* статус/Content-Range проверены до первой записи */
+    ULONGLONG         range_start;     /* ожидаемое начало (offset) при resume */
     OD_HTTP_RESPONSE* resp;            /* для чтения Content-Range по ходу */
     const WCHAR*      local;
     WCHAR*            remote;          /* malloc-имя для progress */
@@ -615,6 +635,43 @@ static int od_dl_sink(void* vctx, const char* data, DWORD len)
                (unsigned long long)c->total, (unsigned long long)c->offset);
     }
 
+    /* Resume: сервер обязан ответить 206 с Content-Range "bytes <offset>-...".
+     * Ответ 200 (Range проигнорирован) означает полное тело: дописывать его в
+     * конец нельзя (файл был бы испорчен) — перезаписываем с нуля. */
+    if (!c->range_checked && c->resp != NULL) {
+        c->range_checked = TRUE;
+        if (c->range_start > 0) {
+            int st = c->resp->status;
+            ULONGLONG cs = (c->resp->content_range[0]) ? od_parse_cr_start(c->resp->content_range) : 0;
+            if (st == 206 && cs == c->range_start) {
+                od_log(OD_LOG_INFO, L"download: resume confirmed at %I64u",
+                       (unsigned long long)c->range_start);
+            } else if (st == 200 || (st == 206 && cs != c->range_start)) {
+                LARGE_INTEGER zero;
+                od_log(OD_LOG_INFO, L"download: server ignored Range (status %d, start %I64u) - restarting from 0",
+                       st, (unsigned long long)cs);
+                zero.QuadPart = 0;
+                if (!SetFilePointerEx(c->hfile, zero, NULL, FILE_BEGIN) ||
+                    !SetEndOfFile(c->hfile)) {
+                    od_set_error(L"Не удалось перезапустить локальный файл (Win32 %lu)", GetLastError());
+                    c->werr = 1;
+                    return 0;
+                }
+                c->offset = 0;
+                c->written = 0;
+                c->range_start = 0;
+                if (c->resp->content_length > 0) {
+                    c->total = c->resp->content_length;
+                    c->total_set = TRUE;
+                }
+            } else {
+                od_set_error(L"Некорректный ответ на Range-запрос (HTTP %d)", st);
+                c->werr = 1;
+                return 0;
+            }
+        }
+    }
+
     if (!WriteFile(c->hfile, data, len, &written, NULL) || written != len) {
         od_set_error(L"Ошибка записи в локальный файл (Win32 %lu)", GetLastError());
         c->werr = 1;
@@ -639,8 +696,13 @@ static int od_dl_sink(void* vctx, const char* data, DWORD len)
                percent, (unsigned long long)(c->offset + c->written),
                (unsigned long long)c->total, r);
         if (r == 0 && c->total == 0) {
-            /* Размер неизвестен: TC мог ответить 0 из-за «0%», не считаем отменой. */
-            od_log(OD_LOG_INFO, L"download: progress returned 0 with unknown total - ignored");
+            /* Размер неизвестен: TC мог ответить 0 из-за «0%»; отменой считаем
+             * только устойчивую серию нулей (>=3 подряд = >=768 КиБ). */
+            c->zero_progress++;
+            if (c->zero_progress >= 3) {
+                c->abort = 1;
+                return 0;
+            }
         } else if (r == 0) {
             if (c->zero_progress >= 1) {
                 c->abort = 1;
@@ -732,6 +794,7 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
     ctx.remote = remote;
     ctx.progress = progress;
     ctx.plugin_nr = plugin_nr;
+    ctx.range_start = use_range ? offset : 0;
 
     /* первый progress — до старта: результат ИГНОРИРУЕМ (TC возвращает 0 на
      * нулевом прогрессе при F3/копировании — это не отмена пользователя). */
@@ -762,7 +825,7 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
            resp.location[0] ? L"(present)" : L"(none)");
 
     /* редирект -> pre-auth Location, второй запрос БЕЗ Authorization */
-    if (st == 302 || st == 303 || st == 307) {
+    if (st == 302 || st == 303 || st == 307 || st == 308) {
         WCHAR loc[OD_URL_MAX];
         if (!resp.location[0]) {
             od_set_error(L"Redirect без заголовка Location от Graph");
@@ -791,6 +854,13 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
                (unsigned long long)ctx.written);
     }
 
+    if (st == 416 && use_range) {
+        /* Диапазон за пределами файла: локальная копия уже не меньше удалённой. */
+        od_log(OD_LOG_INFO, L"download: 416 on resume - local file already complete");
+        od_http_free(&resp);
+        rc = FS_FILE_OK;
+        goto done;
+    }
     if (st >= 400) {
         od_graph_http_error(st, resp.body, gpath);
         od_http_free(&resp);
@@ -811,6 +881,16 @@ int od_graph_get_file(const WCHAR* gpath, const WCHAR* local_path, int copy_flag
     }
     if (ctx.werr) {
         rc = FS_FILE_WRITEERROR;
+        goto done;
+    }
+    /* Сверка размера: "чистый" обрыв раньше Content-Length иначе остался бы
+     * незамеченным (урезанный файл как FS_FILE_OK). Файл оставляем для resume. */
+    if (ctx.total_set && ctx.total > 0 && ctx.offset + ctx.written != ctx.total) {
+        od_log(OD_LOG_ERROR, L"download: truncated - got %I64u of %I64u",
+               (unsigned long long)(ctx.offset + ctx.written), (unsigned long long)ctx.total);
+        od_set_error(L"Файл получен не полностью (%I64u из %I64u байт)",
+                     (unsigned long long)(ctx.offset + ctx.written), (unsigned long long)ctx.total);
+        rc = FS_FILE_READERROR;
         goto done;
     }
 
@@ -1019,7 +1099,9 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
         free(upload_url_w);
 
         /* Graph требует фрагменты >= 320 KiB */
-        chunk = g_cfg.chunk_size;
+        /* Graph требует, чтобы каждый фрагмент кроме последнего был кратен
+         * 320 КиБ; округляем вниз, иначе каждый чанк отклоняется с 400. */
+        chunk = (g_cfg.chunk_size / OD_UPLOAD_CHUNK_UNIT) * OD_UPLOAD_CHUNK_UNIT;
         if (chunk < 320u * 1024u)
             chunk = OD_DEFAULT_CHUNK_SIZE;
 
@@ -1036,6 +1118,7 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
                                     ? chunk : (total - start));
             DWORD got = 0;
             int st2;
+            int zero_progress = 0;   /* подряд нулей ProgressProc (upload) */
 
             while (got < to_read) {
                 DWORD n = 0;
@@ -1084,12 +1167,16 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
 
             start += (ULONGLONG)got;
 
-            /* progress после каждого чанка */
-            {
+            /* progress после каждого чанка: отмена — только два нуля подряд
+             * (TC возвращает 0 и вне отмены; см. download). */
+            if (progress != NULL) {
                 ULONGLONG p = (total > 0) ? (start * 100) / total : 100;
                 int percent = (p > 100) ? 100 : (int)p;
-                if (progress != NULL &&
-                    progress(plugin_nr, (WCHAR*)local_path, remote, percent) == 0) {
+                if (progress(plugin_nr, (WCHAR*)local_path, remote, percent) == 0)
+                    zero_progress++;
+                else
+                    zero_progress = 0;
+                if (zero_progress >= 2) {
                     od_upload_session_cancel(upl);
                     free(buf);
                     rc = FS_FILE_USERABORT;
@@ -1104,12 +1191,9 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
     if (rc != FS_FILE_OK)
         goto done;
 
-    /* последний progress — percent 100 */
-    if (progress != NULL &&
-        progress(plugin_nr, (WCHAR*)local_path, remote, 100) == 0) {
-        rc = FS_FILE_USERABORT;
-        goto done;
-    }
+    /* последний progress: файл уже в облаке, результат колбэка не важен */
+    if (progress != NULL)
+        (void)progress(plugin_nr, (WCHAR*)local_path, remote, 100);
 
     /* MOVE -> удалить локальный файл (ошибка только в лог) */
     if (copy_flags & FS_COPYFLAGS_MOVE) {
@@ -1450,8 +1534,25 @@ int od_graph_renmov(const WCHAR* old_gpath, const WCHAR* new_gpath, BOOL move,
             }
             st = resp.status;
             if (st == 200) {
+                /* Monitor-URL: 200 ещё не значит успех. Graph возвращает
+                 * {"status":"completed"|"failed", "error":{...}}. */
+                cJSON* mon = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
+                const cJSON* js = (mon != NULL) ? cJSON_GetObjectItem(mon, "status") : NULL;
+                BOOL completed = TRUE;
+                if (js != NULL && cJSON_IsString(js) && js->valuestring != NULL &&
+                    strcmp(js->valuestring, "completed") != 0) {
+                    const cJSON* je = cJSON_GetObjectItem(mon, "error");
+                    const cJSON* jm = (je != NULL) ? cJSON_GetObjectItem(je, "message") : NULL;
+                    WCHAR* wm = (jm != NULL && cJSON_IsString(jm)) ? od_utf8_to_wide_alloc(jm->valuestring) : NULL;
+                    od_set_error(L"Сервер не смог скопировать файл (status=%hs): %ls",
+                                 js->valuestring, wm ? wm : L"(нет описания)");
+                    free(wm);
+                    completed = FALSE;
+                }
+                if (mon != NULL)
+                    cJSON_Delete(mon);
                 od_http_free(&resp);
-                rc = FS_FILE_OK;
+                rc = completed ? FS_FILE_OK : FS_FILE_WRITEERROR;
                 goto copy_done;
             }
             if (st >= 400) {

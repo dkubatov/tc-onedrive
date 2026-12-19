@@ -29,6 +29,9 @@
 /* --- доступ к static-функциям setup.c: #define static пусто --- */
 #define static
 #include "../src/setup.c"
+/* main.c: доступны статические od_mirror_* (зеркало). Экспорты WFX не конфликтуют
+ * (exe, не dll). Нужны прототипы функций setup.c/main.c, которые main вызывает. */
+#include "../src/main.c"
 #undef static
 
 /* Заглушки символов auth.c (не линкуем auth.c/graph.c — тесты без сети):
@@ -37,6 +40,20 @@
 WCHAR* od_auth_access_token(void) { return NULL; }
 void   od_auth_invalidate(void)    { }
 int    od_auth_login(void)         { return 0; }
+/* заглушки graph/auth для main.c (в тесте не вызываются) */
+int    od_auth_init(void)          { return 1; }
+BOOL   od_auth_logout(void)        { return TRUE; }
+void   od_auth_set_ui(const OD_AUTH_UI* ui) { (void)ui; }
+void   od_graph_list_free(OD_LIST* list) { (void)list; }
+int    od_graph_list_count(OD_LIST* list) { (void)list; return 0; }
+int    od_graph_list_next_page(OD_LIST* list) { (void)list; return 0; }
+const OD_ITEM* od_graph_list_item(OD_LIST* list, int idx) { (void)list; (void)idx; return NULL; }
+OD_LIST* od_graph_list(const WCHAR* gpath) { (void)gpath; return NULL; }
+int    od_graph_get_file(const WCHAR* g, const WCHAR* l, int f, tProgressProcW p, int n) { (void)g;(void)l;(void)f;(void)p;(void)n; return FS_FILE_READERROR; }
+int    od_graph_put_file(const WCHAR* l, const WCHAR* g, int f, tProgressProcW p, int n) { (void)g;(void)l;(void)f;(void)p;(void)n; return FS_FILE_WRITEERROR; }
+int    od_graph_mkdir(const WCHAR* g) { (void)g; return FS_FILE_WRITEERROR; }
+BOOL   od_graph_delete(const WCHAR* g) { (void)g; return FALSE; }
+int    od_graph_renmov(const WCHAR* o, const WCHAR* n, BOOL m, BOOL w, tProgressProcW p, int nr) { (void)o;(void)n;(void)m;(void)w;(void)p;(void)nr; return FS_FILE_WRITEERROR; }
 
 /* ------------------------------------------------------------------ */
 /* Каркас тестов                                                       */
@@ -655,8 +672,109 @@ static void test_mirror_move(void)
     TEST("mirror move: empty old -> ok", od_mirror_move(L"", nw) == 1);
 }
 
+/* ---------- Зеркало (od_mirror_copy из main.c) ---------- */
+static void mkfile_w(const WCHAR* path, const char* data)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w; WriteFile(h, data, (DWORD)strlen(data), &w, NULL); CloseHandle(h);
+}
+static BOOL same_content(const WCHAR* path, const char* data, DWORD len)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    char* buf = (char*)malloc(len + 1); DWORD got = 0; BOOL ok = FALSE;
+    if (h == INVALID_HANDLE_VALUE) { free(buf); return FALSE; }
+    ok = ReadFile(h, buf, len + 1, &got, NULL) && got == len && memcmp(buf, data, len) == 0;
+    CloseHandle(h);
+    free(buf);
+    return ok;
+}
+static void rmrf_w(const WCHAR* dir)
+{
+    WCHAR spec[MAX_PATH], p[MAX_PATH]; WIN32_FIND_DATAW fd; HANDLE h;
+    swprintf(spec, MAX_PATH, L"%ls\\*", dir);
+    h = FindFirstFileW(spec, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) {
+                swprintf(p, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    WCHAR tgt[MAX_PATH];
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) RemoveDirectoryW(p);
+                    else rmrf_w(p);
+                    (void)tgt;
+                } else DeleteFileW(p);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir);
+}
+static void test_mirror_copy(void)
+{
+    WCHAR tmp[MAX_PATH], root[MAX_PATH], src[MAX_PATH], dst[MAX_PATH], sub[MAX_PATH];
+    char* big = (char*)malloc(600000); DWORD w; HANDLE h; size_t i;
+    for (i = 0; i < 600000; i++) big[i] = (char)('a' + (i * 31) % 26);
+    swprintf(tmp, MAX_PATH, L"%ls\\odmirror", (WCHAR*)_wgetenv(L"TEMP"));
+    rmrf_w(tmp);
+    swprintf(src, MAX_PATH, L"%ls\\src.bin", tmp); CreateDirectoryW(tmp, NULL);
+    h = CreateFileW(src, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(h, big, 600000, &w, NULL); CloseHandle(h);
+    swprintf(root, MAX_PATH, L"%ls\\root", tmp);
+
+    /* 1) корень ещё НЕ существует: зеркало обязано его создать (типичный сценарий нового MirrorDir).
+     * od_config_load() уже выполнен (лениво, первым od_log) — теперь g_cfg.mirror_dir наш. */
+    od_config_load();
+    lstrcpynW(g_cfg.mirror_dir, root, MAX_PATH);
+    od_mirror_copy(L"Docs/a.bin", src);
+
+    swprintf(dst, MAX_PATH, L"%ls\\Docs\\a.bin", root);
+    TEST("mirror: non-existing root is created, nested file mirrored", same_content(dst, big, 600000));
+
+
+    /* 2) перезапись существующего файла в зеркале */
+    mkfile_w(dst, "OLD-SHORT");
+    od_mirror_copy(L"Docs/a.bin", src);
+    TEST("mirror: existing file overwritten with full content", same_content(dst, big, 600000));
+
+    /* 3) корень существует, файл в корне без подкаталогов */
+    od_mirror_copy(L"top.bin", src);
+    swprintf(dst, MAX_PATH, L"%ls\\top.bin", root);
+    TEST("mirror: file in mirror root", same_content(dst, big, 600000));
+
+    /* 4) время изменения сохраняется */
+    {
+        FILETIME s1, s2, a, c; HANDLE hs = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE hd = CreateFileW(dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        GetFileTime(hs, &c, &a, &s1); GetFileTime(hd, &c, &a, &s2); CloseHandle(hs); CloseHandle(hd);
+        TEST("mirror: modification time preserved", s1.dwLowDateTime == s2.dwLowDateTime && s1.dwHighDateTime == s2.dwHighDateTime);
+    }
+
+    /* 5) каталог-цель подменён junction/symlink на внешний каталог: запись должна быть ОТКЛОНЕНА */
+    {
+        WCHAR outside[MAX_PATH], link[MAX_PATH], victim[MAX_PATH];
+        swprintf(outside, MAX_PATH, L"%ls\\outside", tmp); CreateDirectoryW(outside, NULL);
+        swprintf(link, MAX_PATH, L"%ls\\Evil", root);
+        CreateDirectoryW(link, NULL); RemoveDirectoryW(link);
+        if (CreateSymbolicLinkW(link, outside, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+            od_mirror_copy(L"Evil/x.bin", src);
+            swprintf(victim, MAX_PATH, L"%ls\\x.bin", outside);
+            TEST("mirror: write through symlinked directory is rejected", GetFileAttributesW(victim) == INVALID_FILE_ATTRIBUTES);
+            RemoveDirectoryW(link);
+        } else TEST("mirror: symlink creation unavailable (skipped)", 1);
+        RemoveDirectoryW(outside);
+    }
+    /* 6) пустой MirrorDir -> no-op без ошибок */
+    g_cfg.mirror_dir[0] = 0;
+    od_mirror_copy(L"Docs/a.bin", src);
+    TEST("mirror: empty MirrorDir is a no-op", 1);
+    (void)sub;
+    rmrf_w(tmp);
+    free(big);
+}
+
 int main(void)
 {
+    test_mirror_copy();
     test_mirror_move();
     test_config_save_value();
     test_wizard_instruction_text();

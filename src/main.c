@@ -416,6 +416,43 @@ done:
     return ok;
 }
 
+/* Создать каталог со всеми недостающими родителями (по компонентам; UNC-префиксы
+ * \\server\share и \\?\ пропускаются). 1 = каталог существует. */
+static BOOL od_mkpath(const WCHAR* path)
+{
+    WCHAR part[OD_MIRROR_PATH_CAP];
+    size_t i, n = wcslen(path);
+    if (n == 0 || n >= OD_MIRROR_PATH_CAP)
+        return FALSE;
+    for (i = 0; i < n; i++) {
+        WCHAR c = path[i];
+        if (c != L'\\')
+            continue;
+        /* не режем UNC-префикс и корень диска */
+        if (i == 0) continue;
+        memcpy(part, path, i * sizeof(WCHAR));
+        part[i] = 0;
+        if (i <= 2 && part[1] == L':') continue;                /* C: */
+        if (i >= 2 && part[0] == L'\\' && part[1] == L'\\') {
+            /* \\server\share : создаём только начиная с share (3-й компонент) */
+            size_t bs = 0, k;
+            for (k = 2; k < i; k++) if (part[k] == L'\\') bs++;
+            if (bs < 1) continue;
+        }
+        if (!CreateDirectoryW(part, NULL)) {
+            DWORD e = GetLastError();
+            if (e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS)
+                return FALSE;
+        }
+    }
+    if (!CreateDirectoryW(path, NULL)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /* Зеркало: копировать скачанный файл в MirrorDir с относительным путём gpath
  * (создавая подкаталоги). Ошибки только в лог — операция скачивания уже удалась. */
 static void od_mirror_copy(const WCHAR* gpath, const WCHAR* local_path)
@@ -471,15 +508,36 @@ static void od_mirror_copy(const WCHAR* gpath, const WCHAR* local_path)
         return;
     }
 
+    /* Корень создаём при отсутствии (новый MirrorDir в настройках): родитель
+     * корня не проверяем — это путь, выбранный самим пользователем. Затем корень
+     * открывается как reparse-объект и проходит ту же проверку, что и подкаталоги. */
     h = CreateFileW(root, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL,
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                     NULL);
     if (h == INVALID_HANDLE_VALUE) {
         err = GetLastError();
-        od_log(OD_LOG_ERROR, L"mirror: cannot open configured root %lu: %ls",
-               (unsigned long)err, root);
-        goto done;
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            od_log(OD_LOG_ERROR, L"mirror: cannot open configured root %lu: %ls",
+                   (unsigned long)err, root);
+            goto done;
+        }
+        if (!od_mkpath(root)) {
+            err = GetLastError();
+            od_log(OD_LOG_ERROR, L"mirror: cannot create configured root %lu: %ls",
+                   (unsigned long)err, root);
+            goto done;
+        }
+        h = CreateFileW(root, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            od_log(OD_LOG_ERROR, L"mirror: cannot open configured root %lu: %ls",
+                   (unsigned long)err, root);
+            goto done;
+        }
     }
     held_dirs[held_count++] = h;
     if (!GetFileInformationByHandle(h, &root_info) ||
@@ -857,6 +915,10 @@ int __stdcall FsPutFileW(WCHAR* LocalName, WCHAR* RemoteName, int CopyFlags)
         od_set_error(L"Invalid remote path: %ls", RemoteName);
         return FS_FILE_WRITEERROR;
     }
+    if (od_is_virt(gpath)) {
+        od_set_error(L"'%ls' is a built-in item and cannot be overwritten", gpath);
+        return FS_FILE_WRITEERROR;
+    }
     return od_graph_put_file(LocalName, gpath, CopyFlags,
                              g_progress_w, g_plugin_nr);
 }
@@ -890,6 +952,10 @@ int __stdcall FsRenMovFileW(WCHAR* OldName, WCHAR* NewName, BOOL Move,
                      OldName, NewName);
         return FS_FILE_WRITEERROR;
     }
+    if (od_is_virt(gold) || od_is_virt(gnew)) {
+        od_set_error(L"Built-in items ('OneDrive settings', 'Sign out') cannot be renamed or replaced");
+        return FS_FILE_WRITEERROR;
+    }
     return od_graph_renmov(gold, gnew, Move, OverWrite,
                            g_progress_w, g_plugin_nr);
 }
@@ -919,6 +985,10 @@ BOOL __stdcall FsMkDirW(WCHAR* Path)
         return FALSE;
     if (!od_tc_to_graph_path(Path, gpath, OD_PATHBUF)) {
         od_set_error(L"Invalid path: %ls", Path);
+        return FALSE;
+    }
+    if (od_is_virt(gpath)) {
+        od_set_error(L"'%ls' is a built-in item name and cannot be used for a folder", gpath);
         return FALSE;
     }
     return od_graph_mkdir(gpath) == FS_FILE_OK ? TRUE : FALSE;

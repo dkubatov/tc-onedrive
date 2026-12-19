@@ -20,6 +20,6 @@ mkdir -p build
     -Iinc -Isrc -Itests -Wall -O2 -mconsole -Wno-unused-function \
     tests/test_unit.c src/util.c src/cJSON.c \
     -o build/test_unit.exe \
-    -lwinhttp -lshell32 -ladvapi32 -luser32 -lgdi32
+    -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lgdi32 -lole32
 
 echo "OK: build/test_unit.exe"
