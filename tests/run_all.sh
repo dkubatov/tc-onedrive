@@ -40,6 +40,8 @@ else echo "ok"; fi
 step "unit tests"
 bash tests/build_tests.sh >/dev/null 2>&1 || { echo "unit build failed"; fail=$((fail+1)); }
 run "$PWD/build/test_unit.exe"
+echo "--- graph (HTTP stubbed: resume/copy/upload)"
+run "$PWD/build/test_graph.exe"
 
 step "harness (plugin API) x64 + x86"
 # Чистое состояние профиля: без сохранённых настроек/токенов тест не ждёт входа.

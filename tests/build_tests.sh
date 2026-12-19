@@ -23,3 +23,25 @@ mkdir -p build
     -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lgdi32 -lole32
 
 echo "OK: build/test_unit.exe"
+
+# --- test_graph.exe: юнит-тесты src/graph.c с подменой HTTP -------------
+# graph.c компилируется ОТДЕЛЬНО с -Dod_http=test_od_http
+# -Dod_http_stream=test_od_http_stream: все его HTTP-вызовы идут в
+# тестовые реализации из tests/test_graph.c. util.c компилируется без
+# этих флагов и сохраняет собственные od_http/od_http_stream (WinHTTP),
+# но в тестах они не вызываются. Символы auth.c (od_auth_access_token,
+# od_auth_invalidate, od_auth_login) закрыты заглушками в test_graph.c.
+"$CC" --sysroot="$T" -B"$B" \
+    -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 -DCJSON_HIDE_SYMBOLS \
+    -Iinc -Isrc -Itests -Wall -O2 -c src/graph.c \
+    -Dod_http=test_od_http -Dod_http_stream=test_od_http_stream \
+    -o build/graph_test.o
+
+"$CC" --sysroot="$T" -B"$B" \
+    -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0602 -DCJSON_HIDE_SYMBOLS \
+    -Iinc -Isrc -Itests -Wall -O2 -mconsole -Wno-unused-function \
+    tests/test_graph.c build/graph_test.o src/util.c src/cJSON.c \
+    -o build/test_graph.exe \
+    -lwinhttp -lshell32 -ladvapi32 -lcrypt32 -luser32 -lgdi32 -lole32
+
+echo "OK: build/test_graph.exe"

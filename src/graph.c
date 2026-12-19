@@ -96,10 +96,17 @@ static ULONGLONG od_parse_cr_start(const WCHAR* cr)
     ULONGLONG v = 0;
     if (cr == NULL)
         return 0;
-    p = wcsstr(cr, L"bytes=");
-    if (p == NULL)
-        return 0;
-    p += 6;
+    /* RFC 9110: "bytes <start>-<end>/<total>" (пробел после bytes). Принимаем и
+     * нестандартное "bytes=<...>" на случай прокси. */
+    p = wcsstr(cr, L"bytes ");
+    if (p != NULL)
+        p += 6;
+    else {
+        p = wcsstr(cr, L"bytes=");
+        if (p == NULL)
+            return 0;
+        p += 6;
+    }
     while (*p == L' ') p++;
     while (*p >= L'0' && *p <= L'9') { v = v * 10 + (ULONGLONG)(*p - L'0'); p++; }
     return v;
@@ -646,7 +653,7 @@ static int od_dl_sink(void* vctx, const char* data, DWORD len)
             if (st == 206 && cs == c->range_start) {
                 od_log(OD_LOG_INFO, L"download: resume confirmed at %I64u",
                        (unsigned long long)c->range_start);
-            } else if (st == 200 || (st == 206 && cs != c->range_start)) {
+            } else if (st == 200) {
                 LARGE_INTEGER zero;
                 od_log(OD_LOG_INFO, L"download: server ignored Range (status %d, start %I64u) - restarting from 0",
                        st, (unsigned long long)cs);
@@ -931,6 +938,7 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
     DWORD chunk;
     char* buf = NULL;
     int rc = FS_FILE_OK;
+    int zero_progress = 0;   /* подряд нулей ProgressProc (upload), между чанками */
     const WCHAR* conflict_w;
     const char* conflict_a;
     int st;
@@ -1118,7 +1126,6 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
                                     ? chunk : (total - start));
             DWORD got = 0;
             int st2;
-            int zero_progress = 0;   /* подряд нулей ProgressProc (upload) */
 
             while (got < to_read) {
                 DWORD n = 0;
@@ -1195,8 +1202,13 @@ int od_graph_put_file(const WCHAR* local_path, const WCHAR* gpath, int copy_flag
     if (progress != NULL)
         (void)progress(plugin_nr, (WCHAR*)local_path, remote, 100);
 
-    /* MOVE -> удалить локальный файл (ошибка только в лог) */
+    /* MOVE -> удалить локальный файл. Хэндл чтения закрыт заранее: без
+     * FILE_SHARE_DELETE удаление при открытом хэндле даёт sharing violation. */
     if (copy_flags & FS_COPYFLAGS_MOVE) {
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
         if (!DeleteFileW(local_path))
             od_log(OD_LOG_ERROR, L"Не удалось удалить локальный файл после MOVE (Win32 %lu): %ls",
                    GetLastError(), local_path);
