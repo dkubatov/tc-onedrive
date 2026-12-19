@@ -1114,7 +1114,7 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
      * от некорректного внешнего UI — ошибка вместо краха в TC. */
     if ((ui->show_code == NULL) || (ui->wait == NULL)) {
         od_set_error(L"Auth UI is misconfigured (no show_code/wait)");
-        return NULL;
+        goto cleanup;
     }
 
     /* --- 1. POST /devicecode (до 2 попыток: смена tenant по подсказке Microsoft) --- */
@@ -1123,20 +1123,20 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
         for (attempt = 0; ; attempt++) {
             if (!auth_endpoint(url, 192, L"/oauth2/v2.0/devicecode")) {
                 od_set_error(L"Out of memory for URL devicecode endpoint");
-                return NULL;
+                goto cleanup;
             }
             if (!form_init(&f) ||
                 !form_add(&f, L"client_id", g_cfg.client_id) ||
                 !form_add(&f, L"scope", OD_AUTH_SCOPE)) {
                 form_free(&f);
                 od_set_error(L"Out of memory for device code request");
-                return NULL;
+                goto cleanup;
             }
             body = form_body(&f);
             form_free(&f);
             if (body == NULL) {
                 od_set_error(L"Out of memory for device code request");
-                return NULL;
+                goto cleanup;
             }
 
             memset(&req, 0, sizeof(req));
@@ -1155,7 +1155,7 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
             free(body);
             body = NULL;
             if (!rc)                   /* od_set_error заполнена util.c */
-                return NULL;
+                goto cleanup;
             if (resp.status == 200)
                 break;
 
@@ -1179,14 +1179,14 @@ static WCHAR* device_login_locked(const OD_AUTH_UI* ui)
                 root = NULL;
             }
             od_http_free(&resp);
-            return NULL;
+            goto cleanup;
         }
     }
     root = (resp.body != NULL) ? cJSON_Parse(resp.body) : NULL;
     if (root == NULL) {
         od_set_error(L"Invalid JSON in response from devicecode endpoint");
         od_http_free(&resp);
-        return NULL;
+        goto cleanup;
     }
 
     j = cJSON_GetObjectItem(root, "device_code");

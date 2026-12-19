@@ -66,6 +66,11 @@ typedef struct {
 
 extern OD_CONFIG g_cfg;
 
+/* Потокобезопасный снимок строковых полей конфига (писатели — мастер/auth —
+ * меняют g_cfg без блокировки; читатели в фоновых потоках берут копию). */
+void od_config_snapshot(WCHAR* client_id, int cid_cap, WCHAR* tenant, int tenant_cap,
+                        WCHAR* mirror_dir, int mirror_cap);
+
 /* Загружает конфиг (создаёт dir при необходимости, читает ini, применяет
  * дефолты). Идемпотентно, потокобезопасно. Вызывается из FsInit и лениво. */
 void od_config_load(void);

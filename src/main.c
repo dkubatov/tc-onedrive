@@ -472,7 +472,7 @@ static void od_mirror_copy(const WCHAR* gpath, const WCHAR* local_path)
 
     if (gpath == NULL || local_path == NULL || gpath[0] == 0)
         return;
-    lstrcpynW(configured_root, g_cfg.mirror_dir, MAX_PATH);
+    od_config_snapshot(NULL, 0, NULL, 0, configured_root, MAX_PATH);
     if (configured_root[0] == 0)
         return;
 

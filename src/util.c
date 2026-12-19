@@ -36,6 +36,20 @@
 #define OD_RETRY_MAX_SEC   30            /* пауза повтора <= 30 с           */
 
 OD_CONFIG g_cfg;
+static CRITICAL_SECTION g_cfg_cs;
+static INIT_ONCE g_cfg_cs_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK od_cfg_cs_init(INIT_ONCE* o, void* p, void** c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_cfg_cs);
+    return TRUE;
+}
+static void od_cfg_lock(void)
+{
+    InitOnceExecuteOnce(&g_cfg_cs_once, od_cfg_cs_init, NULL, NULL);
+    EnterCriticalSection(&g_cfg_cs);
+}
+static void od_cfg_unlock(void) { LeaveCriticalSection(&g_cfg_cs); }
 
 /* ------------------------------------------------------------------ */
 /* Ленивая инициализация (INIT_ONCE)                                   */
@@ -133,6 +147,16 @@ void od_config_load(void)
 /* Сохранить ClientId/Tenant в config.ini и обновить g_cfg (контракт od.h).
  * Пустой client_id допустим (сброс); NULL трактуется как пусто.
  * tenant == NULL — ключ Tenant не трогаем. 1 = ok, 0 = ошибка записи. */
+void od_config_snapshot(WCHAR* client_id, int cid_cap, WCHAR* tenant, int tenant_cap,
+                        WCHAR* mirror_dir, int mirror_cap)
+{
+    od_cfg_lock();
+    if (client_id)  { lstrcpynW(client_id, g_cfg.client_id, cid_cap); }
+    if (tenant)     { lstrcpynW(tenant, g_cfg.tenant, tenant_cap); }
+    if (mirror_dir) { lstrcpynW(mirror_dir, g_cfg.mirror_dir, mirror_cap); }
+    od_cfg_unlock();
+}
+
 int od_config_save_value(const WCHAR* key, const WCHAR* value)
 {
     od_config_load();
@@ -143,8 +167,10 @@ int od_config_save_value(const WCHAR* key, const WCHAR* value)
                (unsigned long)GetLastError());
         return 0;
     }
+    od_cfg_lock();
     if (wcscmp(key, L"MirrorDir") == 0)
         lstrcpynW(g_cfg.mirror_dir, value ? value : L"", MAX_PATH);
+    od_cfg_unlock();
     return 1;
 }
 
@@ -172,11 +198,13 @@ int od_auth_save_client(const WCHAR* client_id, const WCHAR* tenant)
     /* Обновляем конфиг в памяти. Отдельной критической секции у конфига нет:
      * запись полей идемпотентна и выполняется теми же типами WCHAR[], что
      * читают остальные модули; копирование с гарантированным терминатором. */
+    od_cfg_lock();
     lstrcpynW(g_cfg.client_id, cid,
               (int)(sizeof(g_cfg.client_id) / sizeof(WCHAR)));
     if (tenant != NULL)
         lstrcpynW(g_cfg.tenant, tenant,
                   (int)(sizeof(g_cfg.tenant) / sizeof(WCHAR)));
+    od_cfg_unlock();
     od_log(OD_LOG_INFO, L"ClientId сохранён в %ls", g_cfg.ini_path);
     return 1;
 }
